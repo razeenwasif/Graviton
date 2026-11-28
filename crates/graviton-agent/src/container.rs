@@ -30,6 +30,36 @@ const CONTAINERS: &str = "/run/containers";
 const DISK: &str = "/dev/vda";
 /// Optional read-only shared image disk (`erofs`, `/dev/vdb`).
 const IMAGE_DISK: &str = "/dev/vdb";
+/// Optional read-write ext4 build-cache disk (`/dev/vdc`).
+const CACHE_DISK: &str = "/dev/vdc";
+const CACHE_MNT: &str = "/run/cache";
+
+/// Whether `/dev/vdc` cache disk is attached; formats once if needed and mounts at `CACHE_MNT`.
+fn ensure_cache_disk() -> io::Result<bool> {
+    static READY: std::sync::OnceLock<Result<bool, String>> = std::sync::OnceLock::new();
+    READY
+        .get_or_init(|| mount_cache_disk_inner().map_err(|e| e.to_string()))
+        .clone()
+        .map_err(io::Error::other)
+}
+
+fn mount_cache_disk_inner() -> io::Result<bool> {
+    if !Path::new(CACHE_DISK).exists() {
+        return Ok(false);
+    }
+    invalidate_block_cache(CACHE_DISK);
+    if !is_ext4(CACHE_DISK) {
+        if !Path::new("/sbin/mke2fs").is_file() {
+            return Err(io::Error::other("cache disk is unformatted and /sbin/mke2fs is absent"));
+        }
+        format(CACHE_DISK)?;
+    }
+    fs::create_dir_all(CACHE_MNT)?;
+    crate::linux::mount_with(CACHE_DISK, CACHE_MNT, "ext4", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME, None)
+        .map_err(|e| io::Error::other(format!("mounting {CACHE_DISK}: {e}")))?;
+    let _ = set_mode(Path::new(CACHE_MNT), 0o777);
+    Ok(true)
+}
 
 /// Whether container roots live on the scratch disk: formats and mounts it at
 /// `CONTAINERS` the first time it's asked, once per boot.
@@ -263,12 +293,21 @@ pub fn prepare(id: &str, layers: &[String], fork_from: Option<&str>) -> io::Resu
     Ok((files, false))
 }
 
-/// Flush dirty container filesystem pages and ext4 journals to `/dev/vda` before host APFS `clonefile`.
+/// Flush dirty container filesystem pages and ext4 journals to `/dev/vda` and `/dev/vdc`
+/// before host APFS `clonefile`.
 pub fn sync_containers() {
     if let Ok(dir) = File::open(CONTAINERS) {
         // SAFETY: syncfs(2) on an open directory fd.
         unsafe {
             let _ = libc::syncfs(dir.as_raw_fd());
+        }
+    }
+    if Path::new(CACHE_MNT).is_dir()
+        && let Ok(cdir) = File::open(CACHE_MNT)
+    {
+        // SAFETY: syncfs(2) on an open directory fd.
+        unsafe {
+            let _ = libc::syncfs(cdir.as_raw_fd());
         }
     }
     // SAFETY: sync(2) flushes remaining kernel block buffers.
@@ -277,16 +316,27 @@ pub fn sync_containers() {
     }
 }
 
-/// Mount the container's volumes, tmpfs mounts, and write its network files. Returns whether
-/// the guest's container DNS resolver (`127.0.0.11:53`) is active.
+/// Mount the container's volumes, cache disk, tmpfs mounts, and write its network files.
+/// Returns whether the guest's container DNS resolver (`127.0.0.11:53`) is active.
 pub fn finish(
     id: &str,
     mounts: &[graviton_proto::GuestMount],
     tmpfs: &[graviton_proto::TmpfsMount],
     hostname: &str,
     ip: Option<&str>,
+    cache_mount: Option<&str>,
 ) -> io::Result<bool> {
     let root = rootfs(id)?;
+    if let Some(target_path) = cache_mount
+        && ensure_cache_disk()?
+    {
+        let rel = clean(Path::new(target_path)).ok_or_else(|| io::Error::other(format!("bad cache mount target `{target_path}`")))?;
+        let target = root.join(rel);
+        fs::create_dir_all(&target)?;
+        let _ = set_mode(&target, 0o777);
+        crate::linux::mount_with(CACHE_MNT, &target.to_string_lossy(), "none", libc::MS_BIND, None)
+            .map_err(|e| io::Error::other(format!("binding {CACHE_MNT} at {target_path}: {e}")))?;
+    }
     for m in mounts {
         let rel = clean(Path::new(&m.target)).ok_or_else(|| io::Error::other(format!("bad mount target `{}`", m.target)))?;
         let target = root.join(rel);
@@ -511,6 +561,31 @@ fn umount(path: &Path) -> io::Result<()> {
     let p = CString::new(path.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
     // SAFETY: valid NUL-terminated path.
     if unsafe { libc::umount2(p.as_ptr(), libc::MNT_DETACH) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Drop guest dentry/inode/page cache and re-bind a VirtioFS multi-share directory
+/// inside `container` after restoring a warm VM snapshot with a swapped host directory.
+pub fn remount_share(id: &str, alias_from: Option<&str>, tag: &str, target_path: &str) -> io::Result<()> {
+    let _ = fs::write("/proc/sys/vm/drop_caches", b"3\n");
+    if let Some(src_id) = alias_from
+        && src_id != id
+    {
+        let dst_dir = rootfs(id)?.parent().ok_or_else(|| io::Error::other("missing rootfs parent"))?.to_path_buf();
+        let src_dir = rootfs(src_id)?.parent().ok_or_else(|| io::Error::other("missing alias rootfs parent"))?.to_path_buf();
+        if !dst_dir.exists() && src_dir.exists() {
+            let _ = std::os::unix::fs::symlink(&src_dir, &dst_dir);
+        }
+    }
+    let root = rootfs(id)?;
+    let rel = clean(Path::new(target_path)).ok_or_else(|| io::Error::other(format!("bad share target `{target_path}`")))?;
+    let target = root.join(rel);
+    let _ = umount(&target);
+    let src = Path::new(SHARES).join(tag);
+    fs::create_dir_all(&target)?;
+    crate::linux::mount_with(&src.to_string_lossy(), &target.to_string_lossy(), "none", libc::MS_BIND, None)
+        .map_err(|e| io::Error::other(format!("re-binding {} at {}: {e}", tag, target_path)))?;
+    let _ = fs::write("/proc/sys/vm/drop_caches", b"3\n");
+    Ok(())
 }
 
 /// Resolve `user[:group]` against the container's /etc/passwd and /etc/group.

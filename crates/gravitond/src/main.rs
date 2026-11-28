@@ -1388,9 +1388,21 @@ pub(crate) async fn handle(request: Request, backend: &Backend) -> Response {
                     Request::SaveWarmTemplate { key, container_id } => {
                         Response::WarmTemplateSaved(engine.save_warm_template(&key, &container_id)?)
                     }
-                    Request::RunFromWarmTemplate { key, name, workspace, cpus, memory_mib, env } => {
-                        Response::Container(engine.run_from_warm_template(&key, name, workspace, cpus, memory_mib, env)?)
-                    }
+                    Request::RunFromWarmTemplate {
+                        key,
+                        name,
+                        workspace,
+                        cpus,
+                        memory_mib,
+                        env,
+                        cache_disk,
+                        cache_mount,
+                    } => Response::Container(
+                        engine.run_from_warm_template(&key, name, workspace, cpus, memory_mib, env, cache_disk, cache_mount)?,
+                    ),
+                    Request::SaveCacheDisk { id, dest } => Response::CacheDiskSaved {
+                        size_bytes: engine.save_cache_disk(&id, std::path::Path::new(&dest))?,
+                    },
                     Request::ListWarmTemplates => Response::WarmTemplates(engine.list_warm_templates()),
                     Request::DeleteWarmTemplate { key } => {
                         Response::WarmTemplateDeleted { key: engine.delete_warm_template(&key)? }

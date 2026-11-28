@@ -563,6 +563,19 @@ unsafe fn build_configuration(
             let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(VZVirtioBlockDeviceConfiguration::alloc(), disk);
             storage.push(block.into_super());
         }
+        if let Some(cache) = &config.cache_disk {
+            let disk = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
+                VZDiskImageStorageDeviceAttachment::alloc(),
+                &file_url(cache),
+                false,
+                VZDiskImageCachingMode::Uncached,
+                VZDiskImageSynchronizationMode::None,
+            )
+            .map_err(|e| VmmError::Framework(format!("cache disk {}: {}", cache.display(), e.localizedDescription())))?;
+            let disk: &VZStorageDeviceAttachment = &disk;
+            let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(VZVirtioBlockDeviceConfiguration::alloc(), disk);
+            storage.push(block.into_super());
+        }
         if !storage.is_empty() {
             c.setStorageDevices(&NSArray::<VZStorageDeviceConfiguration>::from_retained_slice(&storage));
         }

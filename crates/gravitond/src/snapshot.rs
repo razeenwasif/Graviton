@@ -46,20 +46,22 @@ pub struct Shape {
     pub cpus: u32,
     pub memory_mib: u64,
     pub rosetta: bool,
+    pub cache_disk: bool,
     pub fingerprint: String,
 }
 
 impl Shape {
     pub fn dir_name(&self) -> String {
         let mode = if self.rosetta { "rosetta" } else { "native" };
-        format!("{}c-{}m-{mode}-{}", self.cpus, self.memory_mib, self.fingerprint)
+        let cache = if self.cache_disk { "-cache" } else { "" };
+        format!("{}c-{}m-{mode}{cache}-{}", self.cpus, self.memory_mib, self.fingerprint)
     }
 
     pub fn macs_for_slot(&self, slot: usize) -> (String, String) {
         let mut h = Sha256::new();
         h.update(self.cpus.to_le_bytes());
         h.update(self.memory_mib.to_le_bytes());
-        h.update([u8::from(self.rosetta), slot as u8]);
+        h.update([u8::from(self.rosetta), u8::from(self.cache_disk), slot as u8]);
         let digest = h.finalize();
         // Locally administered unicast OUI `02:47:72` ("Gr") for eth0 NAT and
         // `06:47:72` for eth1 switch; low nibble carries the slot index so slots
@@ -76,6 +78,8 @@ struct SlotMeta {
     cpus: u32,
     memory_mib: u64,
     rosetta: bool,
+    #[serde(default)]
+    cache_disk: bool,
     fingerprint: String,
     slot: usize,
     nat_mac: String,
@@ -168,7 +172,8 @@ impl SnapshotPool {
     /// `switch_port`, `multi_share_tag = Some("graviton")`, `shares`, `rosetta`,
     /// and `balloon = true`. Returns `Ok(None)` when no idle slot is ready or
     /// when a stale `.vzsave` fails to restore (after discarding the stale file).
-    pub fn try_restore(&self, config: &VmConfig) -> Result<Option<(AppleVm, SnapshotLease)>> {
+    /// Return `Ok(Some((vm, lease, identity)))` when an idle snapshot slot is ready.
+    pub fn try_restore(&self, config: &VmConfig) -> Result<Option<(AppleVm, SnapshotLease, VmIdentity)>> {
         if !self.enabled() || config.network != NetworkMode::Nat {
             return Ok(None);
         }
@@ -185,7 +190,13 @@ impl SnapshotPool {
         let Ok(fingerprint) = guest_fingerprint(guest_dir) else {
             return Ok(None);
         };
-        let shape = Shape { cpus: config.cpus, memory_mib: config.memory_mib, rosetta: config.rosetta, fingerprint };
+        let shape = Shape {
+            cpus: config.cpus,
+            memory_mib: config.memory_mib,
+            rosetta: config.rosetta,
+            cache_disk: config.cache_disk.is_some(),
+            fingerprint,
+        };
         let shape_key = shape.dir_name();
 
         let reserved = {
@@ -218,17 +229,18 @@ impl SnapshotPool {
             }
         };
         let (nat_mac, switch_mac) = shape.macs_for_slot(slot);
-        let mut restore_cfg = config.clone();
-        restore_cfg.cmdline = SNAPSHOT_CMDLINE.into();
-        restore_cfg.identity = Some(VmIdentity {
+        let identity = VmIdentity {
             machine_id,
             nat_mac: Some(nat_mac),
             switch_mac: Some(switch_mac),
-        });
+        };
+        let mut restore_cfg = config.clone();
+        restore_cfg.cmdline = SNAPSHOT_CMDLINE.into();
+        restore_cfg.identity = Some(identity.clone());
 
         let state_path = dir.join("state.vzsave");
         match AppleHypervisor::new().restore_vm(&restore_cfg, &state_path) {
-            Ok(vm) => Ok(Some((vm, lease))),
+            Ok(vm) => Ok(Some((vm, lease, identity))),
             Err(graviton_vmm::VmmError::SnapshotLocked(msg)) => {
                 *self.last_locked_at.lock().unwrap() = Some(Instant::now());
                 if !self.logged_locked.swap(true, Ordering::Relaxed) {
@@ -248,7 +260,7 @@ impl SnapshotPool {
 
     /// Warm one new snapshot slot in the background if this shape isn't full yet
     /// and no other background warm is already in progress.
-    pub fn maybe_warm_background(self: &Arc<Self>, blobs_dir: PathBuf, cpus: u32, memory_mib: u64, rosetta: bool) {
+    pub fn maybe_warm_background(self: &Arc<Self>, blobs_dir: PathBuf, cpus: u32, memory_mib: u64, rosetta: bool, cache_disk: bool) {
         if !self.enabled() || self.pause_reason().is_some() {
             return;
         }
@@ -258,7 +270,7 @@ impl SnapshotPool {
         let pool = Arc::clone(self);
         let flag = Arc::clone(&self.bg_warming);
         let _ = std::thread::Builder::new().name("snapshot-warm".into()).spawn(move || {
-            let res = pool.warm_slots(&blobs_dir, cpus, memory_mib, rosetta, 1);
+            let res = pool.warm_slots_with_cache(&blobs_dir, cpus, memory_mib, rosetta, cache_disk, 1);
             flag.store(false, Ordering::SeqCst);
             if let Err(err) = res {
                 eprintln!("background snapshot warm ({cpus}c/{memory_mib}m): {err:#}");
@@ -266,10 +278,6 @@ impl SnapshotPool {
         });
     }
 
-    /// Ensure at least `target_slots` (clamped to `1..=MAX_SLOTS_PER_SHAPE`) exist
-    /// for `(cpus, memory_mib, rosetta)`, warming any missing slots synchronously.
-    /// When `incremental` is handled via `warm_slots(..., 1)` from background warming,
-    /// warms up to `count` *additional* empty slots.
     fn check_warm_allowed(&self) -> Result<()> {
         if !self.enabled() {
             bail!("VM snapshots are disabled (GRAVITON_NO_SNAPSHOTS=1)");
@@ -281,6 +289,18 @@ impl SnapshotPool {
     }
 
     pub fn warm_slots(&self, blobs_dir: &Path, cpus: u32, memory_mib: u64, rosetta: bool, add_count: usize) -> Result<usize> {
+        self.warm_slots_with_cache(blobs_dir, cpus, memory_mib, rosetta, false, add_count)
+    }
+
+    pub fn warm_slots_with_cache(
+        &self,
+        blobs_dir: &Path,
+        cpus: u32,
+        memory_mib: u64,
+        rosetta: bool,
+        cache_disk: bool,
+        add_count: usize,
+    ) -> Result<usize> {
         self.check_warm_allowed()?;
         if rosetta && !AppleHypervisor::rosetta_available() {
             bail!("Rosetta for Linux isn't available on this Mac (run `softwareupdate --install-rosetta`)");
@@ -288,7 +308,7 @@ impl SnapshotPool {
         let guest = paths::guest_dir();
         let fingerprint = guest_fingerprint(&guest)?;
         self.prune_stale_fingerprints(&fingerprint);
-        let shape = Shape { cpus, memory_mib, rosetta, fingerprint };
+        let shape = Shape { cpus, memory_mib, rosetta, cache_disk, fingerprint };
         let shape_key = shape.dir_name();
 
         let mut warmed = 0usize;
@@ -324,7 +344,7 @@ impl SnapshotPool {
         self.check_warm_allowed()?;
         let guest = paths::guest_dir();
         let fingerprint = guest_fingerprint(&guest)?;
-        let shape = Shape { cpus, memory_mib, rosetta, fingerprint };
+        let shape = Shape { cpus, memory_mib, rosetta, cache_disk: false, fingerprint };
         let existing = (0..MAX_SLOTS_PER_SHAPE)
             .filter(|&slot| self.slot_dir(&shape, slot).join("state.vzsave").is_file())
             .count();
@@ -371,6 +391,9 @@ impl SnapshotPool {
         config.rosetta = shape.rosetta;
         config.balloon = true;
         config.image_disk = Some(self.ensure_ro_placeholder()?);
+        if shape.cache_disk {
+            config.cache_disk = Some(self.ensure_cache_placeholder()?);
+        }
         config.identity = Some(VmIdentity {
             machine_id,
             nat_mac: Some(nat_mac.clone()),
@@ -402,6 +425,7 @@ impl SnapshotPool {
             cpus: shape.cpus,
             memory_mib: shape.memory_mib,
             rosetta: shape.rosetta,
+            cache_disk: shape.cache_disk,
             fingerprint: shape.fingerprint.clone(),
             slot,
             nat_mac,
@@ -554,6 +578,20 @@ impl SnapshotPool {
         Ok(path)
     }
 
+    fn ensure_cache_placeholder(&self) -> Result<PathBuf> {
+        let path = self.root.join(".placeholder-cache-64g.img");
+        let wanted = 64u64 << 30;
+        if path.is_file() && fs::metadata(&path).is_ok_and(|m| m.len() == wanted) {
+            return Ok(path);
+        }
+        fs::create_dir_all(&self.root)?;
+        let tmp = self.root.join(format!(".placeholder-cache-64g.{}.tmp", std::process::id()));
+        let f = File::create(&tmp)?;
+        f.set_len(wanted)?;
+        fs::rename(&tmp, &path)?;
+        Ok(path)
+    }
+
     /// Drop any snapshot directories built for an older guest kernel/initrd or macOS build.
     fn prune_stale_fingerprints(&self, active_fp: &str) {
         let Ok(entries) = fs::read_dir(&self.root) else { return };
@@ -625,7 +663,7 @@ mod tests {
 
     #[test]
     fn slot_macs_are_unique_and_locally_administered() {
-        let shape = Shape { cpus: 2, memory_mib: 1024, rosetta: false, fingerprint: "abcdef012345".into() };
+        let shape = Shape { cpus: 2, memory_mib: 1024, rosetta: false, cache_disk: false, fingerprint: "abcdef012345".into() };
         let mut seen = HashSet::new();
         for slot in 0..MAX_SLOTS_PER_SHAPE {
             let (nat, sw) = shape.macs_for_slot(slot);
@@ -636,7 +674,7 @@ mod tests {
             assert!(seen.insert(sw));
         }
         // Different shape produces different MACs even for slot 0.
-        let rosetta_shape = Shape { cpus: 2, memory_mib: 1024, rosetta: true, fingerprint: "abcdef012345".into() };
+        let rosetta_shape = Shape { cpus: 2, memory_mib: 1024, rosetta: true, cache_disk: true, fingerprint: "abcdef012345".into() };
         assert_ne!(shape.macs_for_slot(0), rosetta_shape.macs_for_slot(0));
     }
 }

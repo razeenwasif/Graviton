@@ -1479,6 +1479,9 @@ fn run(cli: Cli) -> Result<()> {
                 ulimits,
                 egress,
                 chaos,
+                cache_disk: None,
+                cache_mount: None,
+                saveable: false,
             };
             if tty {
                 let code = run_tty(&target, spec, interactive)?;

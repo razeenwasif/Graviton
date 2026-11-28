@@ -1205,6 +1205,7 @@ fn prepare(b: &mut Builder, container: &str, layers: &[BuiltLayer]) -> Result<()
         hostname: Some("graviton-build".into()),
         now_secs: None,
         fork_from: None,
+        cache_mount: None,
     })? {
         AgentEvent::Prepared { .. } => {
             b.prepared.insert(container.into());

@@ -139,7 +139,7 @@ pub(crate) mod linux {
                 continue;
             }
             match decode_line::<AgentRequest>(line.as_bytes()) {
-                Ok(AgentRequest::Prepare { container, layers, mounts, tmpfs, hostname, now_secs, fork_from }) => {
+                Ok(AgentRequest::Prepare { container, layers, mounts, tmpfs, hostname, now_secs, fork_from, cache_mount }) => {
                     let t0 = std::time::Instant::now();
                     if let Some(secs) = now_secs {
                         set_wall_clock(secs);
@@ -148,7 +148,14 @@ pub(crate) mod linux {
                     crate::net::start();
                     let result = crate::container::prepare(&container, &layers, fork_from.as_deref()).and_then(|(files, reused)| {
                         let ip = crate::net::wait(std::time::Duration::from_secs(8));
-                        let dns = crate::container::finish(&container, &mounts, &tmpfs, hostname.as_deref().unwrap_or(&container), ip.as_deref())?;
+                        let dns = crate::container::finish(
+                            &container,
+                            &mounts,
+                            &tmpfs,
+                            hostname.as_deref().unwrap_or(&container),
+                            ip.as_deref(),
+                            cache_mount.as_deref(),
+                        )?;
                         Ok((files, reused, ip, dns))
                     });
                     match result {
@@ -382,6 +389,12 @@ pub(crate) mod linux {
                     Ok(()) => send(&writer, &AgentEvent::Done),
                     Err(err) => send(&writer, &AgentEvent::Error { message: err }),
                 },
+                Ok(AgentRequest::RemountShare { container, alias_from, tag, target }) => {
+                    match crate::container::remount_share(&container, alias_from.as_deref(), &tag, &target) {
+                        Ok(()) => send(&writer, &AgentEvent::Done),
+                        Err(err) => send(&writer, &AgentEvent::Error { message: err.to_string() }),
+                    }
+                }
                 Ok(AgentRequest::Shutdown) => power_off(),
                 Err(err) => send(&writer, &AgentEvent::Error { message: format!("bad request: {err}") }),
             }

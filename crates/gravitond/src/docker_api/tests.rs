@@ -112,6 +112,9 @@ fn filters_containers_with_label_and_semantics() {
         disk_source_id: None,
         egress: EgressPolicy::default(),
         chaos: ChaosProfile::default(),
+        cache_disk: None,
+        cache_mount: None,
+        saveable: false,
     };
 
     // Go map filter style (AND across label keys)

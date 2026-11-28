@@ -727,6 +727,9 @@ fn service_to_run_spec(proj: &ComposeProject, svc: &ComposeService) -> RunSpec {
         ulimits: svc.ulimits.clone(),
         egress: None,
         chaos: None,
+        cache_disk: None,
+        cache_mount: None,
+        saveable: false,
     }
 }
 

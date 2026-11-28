@@ -608,6 +608,9 @@ pub async fn create_container(
         ulimits,
         egress: None,
         chaos: None,
+        cache_disk: None,
+        cache_mount: None,
+        saveable: false,
     };
 
     let res = tokio::task::spawn_blocking(move || engine.create_container_local(spec)).await?;

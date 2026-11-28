@@ -889,6 +889,15 @@ pub struct RunSpec {
     /// Host-enforced latency, jitter, loss, and bandwidth chaos profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chaos: Option<ChaosProfile>,
+    /// Host path to a persistent sparse ext4 build-cache disk attached as `/dev/vdc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_disk: Option<String>,
+    /// Mount path inside the container for `cache_disk` (defaults to `/cache`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_mount: Option<String>,
+    /// Boot VM with Virtualization.framework save/restore support (used for warm templates).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saveable: bool,
 }
 
 /// Host-enforced container egress firewall mode (zero-bypass: restricted modes omit the NAT NIC).
@@ -1858,7 +1867,13 @@ pub enum Request {
         memory_mib: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         env: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_disk: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_mount: Option<String>,
     },
+    /// Quiesce a container's `/cache` disk (`/dev/vdc`) and APFS-clone it to `dest`.
+    SaveCacheDisk { id: String, dest: String },
     /// List saved warm CI templates.
     ListWarmTemplates,
     /// Remove a saved warm CI template.
@@ -2024,6 +2039,7 @@ pub enum Response {
     WarmTemplateSaved(WarmTemplateInfo),
     WarmTemplates(Vec<WarmTemplateInfo>),
     WarmTemplateDeleted { key: String },
+    CacheDiskSaved { size_bytes: u64 },
     MigrationReady(MigrationPrepareResult),
     MigrationArchive(MigrationBundleInfo),
     MigrationImported(ContainerSummary),
@@ -2134,6 +2150,9 @@ pub enum AgentRequest {
         /// When booting a forked container whose cloned ext4 still holds `/run/containers/<fork_from>`, rename it to `<container>`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fork_from: Option<String>,
+        /// Optional mount target inside container rootfs for `/dev/vdc` cache disk (e.g. `/cache`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_mount: Option<String>,
     },
     /// Run a process. With `container`, it runs chrooted into that container's
     /// root filesystem in new mount, UTS and IPC namespaces.
@@ -2262,6 +2281,14 @@ pub enum AgentRequest {
     EgressStream { id: u64 },
     /// Remove the guest's `eth0` default route on live downgrade from Unrestricted to Offline/Allowlist.
     DropDefaultRoute,
+    /// Re-bind a VirtioFS multi-share entry inside `container` and drop stale dentry caches after snapshot restore.
+    RemountShare {
+        container: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias_from: Option<String>,
+        tag: String,
+        target: String,
+    },
     Shutdown,
 }
 
@@ -2546,6 +2573,9 @@ mod tests {
             ulimits: vec![],
             egress: None,
             chaos: None,
+            cache_disk: None,
+            cache_mount: None,
+            saveable: false,
         }));
         assert_eq!(decode_line::<Request>(&encode_line(&compose_run)).unwrap(), compose_run);
         assert_eq!("always".parse::<RestartPolicy>().unwrap(), RestartPolicy::Always);
@@ -3183,6 +3213,9 @@ mod tests {
             ulimits: vec![UlimitSpec { name: "nofile".into(), soft: 2048, hard: 4096 }],
             egress: None,
             chaos: None,
+            cache_disk: None,
+            cache_mount: None,
+            saveable: false,
         }));
         assert_eq!(decode_line::<Request>(&encode_line(&run)).unwrap(), run);
     }
@@ -3279,7 +3312,9 @@ mod tests {
                 hostname: Some("c2".into()),
                 now_secs: None,
                 fork_from: Some("c1".into()),
+                cache_mount: Some("/cache".into()),
             },
+            AgentRequest::RemountShare { container: "c2".into(), alias_from: Some("c1".into()), tag: "v0".into(), target: "/workspace".into() },
         ] {
             assert_eq!(decode_line::<AgentRequest>(&encode_line(&agent_req)).unwrap(), agent_req);
         }
@@ -3335,7 +3370,10 @@ mod tests {
                 cpus: Some(4),
                 memory_mib: Some(2048),
                 env: vec!["CI=true".into()],
+                cache_disk: Some("/tmp/cache.img".into()),
+                cache_mount: Some("/cache".into()),
             },
+            Request::SaveCacheDisk { id: "ntr-2".into(), dest: "/tmp/saved-cache.img".into() },
             Request::ListWarmTemplates,
             Request::DeleteWarmTemplate { key: "warm-rust-1".into() },
         ] {

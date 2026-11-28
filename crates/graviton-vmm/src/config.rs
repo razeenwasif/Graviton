@@ -43,6 +43,8 @@ pub struct VmConfig {
     pub rootfs: PathBuf,
     /// Optional read-only EROFS image attached as `/dev/vdb` (`lowerdir` for overlayfs).
     pub image_disk: Option<PathBuf>,
+    /// Optional read-write ext4 build-cache disk attached as `/dev/vdc`.
+    pub cache_disk: Option<PathBuf>,
     pub cmdline: String,
     pub network: NetworkMode,
     pub shares: Vec<SharedDirectory>,
@@ -88,6 +90,7 @@ impl VmConfig {
             initrd: initrd.into(),
             rootfs: rootfs.into(),
             image_disk: None,
+            cache_disk: None,
             cmdline: "console=hvc0 quiet panic=-1".into(),
             network: NetworkMode::Nat,
             shares: Vec::new(),

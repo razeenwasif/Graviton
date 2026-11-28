@@ -42,7 +42,7 @@ use graviton_proto::{
     decode_line, encode_line, parse_tmpfs_spec, validate_ulimit,
 };
 use graviton_vmm::apple::{AppleHypervisor, AppleVm};
-use graviton_vmm::{NetworkMode, SharedDirectory, VmConfig, VmHandle};
+use graviton_vmm::{NetworkMode, SharedDirectory, VmConfig, VmHandle, VmIdentity};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const DEFAULT_CPUS: u32 = 2;
@@ -137,6 +137,15 @@ pub(crate) struct ContainerSpec {
     /// Host-enforced network chaos profile.
     #[serde(default)]
     pub(crate) chaos: ChaosProfile,
+    /// Host path to a persistent sparse ext4 cache disk attached as `/dev/vdc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cache_disk: Option<PathBuf>,
+    /// Mount path inside the container for `/dev/vdc` (defaults to `/cache`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cache_mount: Option<String>,
+    /// Boot VM with save/restore support so warm templates can capture `.vzsave` RAM state.
+    #[serde(default)]
+    pub(crate) saveable: bool,
 }
 
 /// Interactive `grav run -it` handle returned to the control connection.
@@ -205,6 +214,10 @@ struct Running {
     port: Option<crate::switch::Port>,
     /// Exclusive lease on the snapshot slot this VM restored from; released after the VM stops.
     _snapshot: Option<crate::snapshot::SnapshotLease>,
+    /// Hardware identity (`machine_id`, NIC MACs) when booted saveable or restored from snapshot.
+    vm_identity: Option<VmIdentity>,
+    /// Exclusive lease on a warm `.vzsave` template while restored container runs.
+    _warm_lease: Option<WarmTemplateLease>,
     /// Live firewall & chaos policy shared with host `EgressGateway`.
     network_policy: Arc<RwLock<ContainerNetworkPolicy>>,
     /// Guard so at most one `WatchXRay` vsock consumer runs per VM boot.
@@ -279,6 +292,20 @@ pub struct Engine {
     rt: tokio::runtime::Handle,
     state_path: PathBuf,
     pub tunnels: Arc<crate::migrate::TunnelManager>,
+    warm_template_leases: Arc<Mutex<HashSet<String>>>,
+}
+
+struct WarmTemplateLease {
+    leases: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for WarmTemplateLease {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.leases.lock() {
+            set.remove(&self.key);
+        }
+    }
 }
 
 impl Engine {
@@ -317,6 +344,7 @@ impl Engine {
             rt: tokio::runtime::Handle::current(),
             state_path: paths::support_dir().join("containers.json"),
             tunnels: Arc::new(crate::migrate::TunnelManager::default()),
+            warm_template_leases: Arc::new(Mutex::new(HashSet::new())),
         });
         let autostart = engine.restore()?;
         let known: HashSet<String> = engine.store.lock().unwrap().containers().iter().map(|c| c.id.clone()).collect();
@@ -908,6 +936,9 @@ impl Engine {
             disk_source_id: None,
             egress: spec.egress.unwrap_or_default(),
             chaos: spec.chaos.unwrap_or_default(),
+            cache_disk: spec.cache_disk.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from),
+            cache_mount: spec.cache_mount.filter(|s| !s.trim().is_empty()),
+            saveable: spec.saveable,
         };
 
         let id = new_id();
@@ -1970,9 +2001,46 @@ impl Engine {
             let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700));
         }
 
-        let src_disk = paths::vms_dir().join(&src.id).join(SCRATCH_DISK);
+        let src_vm_dir = paths::vms_dir().join(&src.id);
+        let src_disk = src_vm_dir.join(SCRATCH_DISK);
         if src_disk.is_file() {
             clone_sparse_file(&src_disk, &tmp_dir.join(SCRATCH_DISK))?;
+        }
+        let src_cache = src_vm_dir.join(CACHE_DISK_FILE);
+        let has_cache_disk = src_cache.is_file();
+        if has_cache_disk {
+            clone_sparse_file(&src_cache, &tmp_dir.join(CACHE_DISK_FILE))?;
+        }
+
+        let mut has_vm_state = false;
+        let mut nat_mac = None;
+        let mut switch_mac = None;
+        let guest_fp = crate::snapshot::guest_fingerprint(&paths::guest_dir()).unwrap_or_default();
+        if src.status == ContainerStatus::Running && AppleHypervisor::session_unlocked() {
+            let vm_info = {
+                let running = self.running.lock().unwrap();
+                running.get(&src.id).and_then(|r| r.vm_identity.as_ref().map(|id| (Arc::clone(&r.vm), id.clone())))
+            };
+            if let Some((vm, ident)) = vm_info {
+                let vz_path = tmp_dir.join("state.vzsave");
+                let mid_path = tmp_dir.join("machine_id.bin");
+                let res: Result<()> = vm
+                    .save_state(&vz_path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| Ok(fs::write(&mid_path, &ident.machine_id)?));
+                match res {
+                    Ok(()) => {
+                        has_vm_state = true;
+                        nat_mac = ident.nat_mac;
+                        switch_mac = ident.switch_mac;
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&vz_path);
+                        let _ = fs::remove_file(&mid_path);
+                        self.log(&src.id, LogLevel::Warn, LogStream::System, format!("non-fatal: couldn't capture warm .vzsave: {e}"));
+                    }
+                }
+            }
         }
 
         let mut clean_spec = source_spec.clone();
@@ -1985,12 +2053,20 @@ impl Engine {
 
         let created_at = now_secs() as i64;
         let manifest = WarmTemplateManifest {
-            version: 1,
+            version: 2,
             key: key.clone(),
             image_ref: src.image.clone(),
             source_container_id: clean_spec.disk_source_id.clone().unwrap_or_else(|| src.id.clone()),
             spec: clean_spec,
             created_at,
+            has_vm_state,
+            has_cache_disk,
+            cpus: source_spec.cpus,
+            memory_mib: source_spec.memory_mib,
+            rosetta: source_spec.image.architecture == "amd64" && graviton_image::guest_arch() != "amd64",
+            guest_fingerprint: guest_fp,
+            nat_mac,
+            switch_mac,
         };
         let mpath = tmp_dir.join("manifest.json");
         fs::write(&mpath, serde_json::to_vec_pretty(&manifest)?)?;
@@ -2019,6 +2095,8 @@ impl Engine {
     }
 
     /// Launch a warm CI container from a saved template with a newly mounted commit `/workspace` and fresh env.
+    /// Restores `.vzsave` RAM state when unlocked and shape/lease permit; otherwise falls back cleanly to disk-only warm boot.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_from_warm_template(
         self: &Arc<Self>,
         key: &str,
@@ -2027,6 +2105,8 @@ impl Engine {
         cpus: Option<u32>,
         memory_mib: Option<u64>,
         env: Vec<String>,
+        cache_disk: Option<String>,
+        cache_mount: Option<String>,
     ) -> Result<ContainerSummary> {
         let key = validate_checkpoint_key(key)?;
         let tpl_dir = paths::warm_templates_dir().join(&key);
@@ -2056,8 +2136,14 @@ impl Engine {
         if tpl_disk.is_file() {
             clone_sparse_file(&tpl_disk, &vm_dir.join(SCRATCH_DISK))?;
         }
+        let tpl_cache = tpl_dir.join(CACHE_DISK_FILE);
+        let requested_cache = cache_disk.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        let effective_cache_src = requested_cache.clone().or_else(|| tpl_cache.is_file().then(|| tpl_cache.clone()));
+        if let Some(ref csrc) = effective_cache_src {
+            let _ = prepare_cache_disk(&vm_dir, csrc)?;
+        }
 
-        let mut cs = manifest.spec;
+        let mut cs = manifest.spec.clone();
         if let Some(c) = cpus {
             cs.cpus = c.max(1);
         }
@@ -2067,7 +2153,7 @@ impl Engine {
         cs.env = merge_env_vars(&cs.env, &env)?;
         cs.argv = vec!["sh".into(), "-c".into(), "while :; do sleep 3600; done".into()];
         cs.volumes = vec![Volume {
-            source: workspace,
+            source: workspace.clone(),
             target: "/workspace".into(),
             read_only: false,
             name: None,
@@ -2076,11 +2162,16 @@ impl Engine {
         cs.hostname = Some(name.clone());
         cs.forked_from = Some(manifest.source_container_id.clone());
         cs.disk_source_id = tpl_disk.is_file().then(|| manifest.source_container_id.clone());
+        cs.cache_disk = effective_cache_src;
+        if let Some(cm) = cache_mount.filter(|s| !s.trim().is_empty()) {
+            cs.cache_mount = Some(cm);
+        }
+        cs.saveable = true;
 
         let summary = ContainerSummary {
             id: cid.clone(),
-            name,
-            image: manifest.image_ref,
+            name: name.clone(),
+            image: manifest.image_ref.clone(),
             status: ContainerStatus::Created,
             exit_code: None,
             ports: vec![],
@@ -2098,16 +2189,232 @@ impl Engine {
             project: cs.project.clone(),
             service: cs.service.clone(),
             health: None,
-            forked_from: Some(manifest.source_container_id),
+            forked_from: Some(manifest.source_container_id.clone()),
         };
         {
             let mut store = self.store.lock().unwrap();
             store.insert(summary)?;
-            self.specs.lock().unwrap().insert(cid.clone(), cs);
+            self.specs.lock().unwrap().insert(cid.clone(), cs.clone());
         }
         self.save();
-        self.refresh_images();
+
+        // Attempt .vzsave RAM-snapshot restore when unlocked, matching shape/geometry, and not leased.
+        // Only swap workspace when caller's cache_disk was not swapped under a mounted ext4 filesystem.
+        let active_fp = crate::snapshot::guest_fingerprint(&paths::guest_dir()).unwrap_or_default();
+        let source_still_running = self.running.lock().unwrap().contains_key(&manifest.source_container_id);
+        let can_ram_restore = manifest.version >= 2
+            && manifest.has_vm_state
+            && !source_still_running
+            && requested_cache.is_none()
+            && cs.cache_disk.is_some() == manifest.has_cache_disk
+            && cs.cpus == manifest.cpus
+            && cs.memory_mib == manifest.memory_mib
+            && !cs.egress.is_restricted()
+            && !active_fp.is_empty()
+            && active_fp == manifest.guest_fingerprint
+            && AppleHypervisor::session_unlocked()
+            && tpl_dir.join("state.vzsave").is_file()
+            && tpl_dir.join("machine_id.bin").is_file();
+
+        if can_ram_restore {
+            let acquired = self.warm_template_leases.lock().unwrap().insert(key.clone());
+            if acquired {
+                let lease = WarmTemplateLease {
+                    leases: Arc::clone(&self.warm_template_leases),
+                    key: key.clone(),
+                };
+                match self.restore_warm_vm(&cid, &name, &cs, &tpl_dir, &manifest, lease) {
+                    Ok(c) => return Ok(c),
+                    Err(e) => {
+                        self.log(&cid, LogLevel::Warn, LogStream::System, format!("warm .vzsave restore fell back to disk boot: {e:#}"));
+                    }
+                }
+            }
+        }
         self.launch(&cid)
+    }
+
+    fn restore_warm_vm(
+        self: &Arc<Self>,
+        cid: &str,
+        name: &str,
+        cs: &ContainerSpec,
+        tpl_dir: &Path,
+        manifest: &WarmTemplateManifest,
+        lease: WarmTemplateLease,
+    ) -> Result<ContainerSummary> {
+        let vm_dir = paths::vms_dir().join(cid);
+        let guest = paths::guest_dir();
+        let erofs_disk = crate::erofs::ensure_image_disk(&self.blobs, &cs.image.layers)?;
+        let machine_id = fs::read(tpl_dir.join("machine_id.bin"))?;
+        let identity = VmIdentity {
+            machine_id,
+            nat_mac: manifest.nat_mac.clone(),
+            switch_mac: manifest.switch_mac.clone(),
+        };
+        let port = self.switch.attach_to(cs.networks.iter().cloned())?;
+        let mut config = VmConfig::new(guest.join("vmlinux"), guest.join("initrd.img"), vm_dir.join(SCRATCH_DISK));
+        config.cpus = manifest.cpus;
+        config.memory_mib = manifest.memory_mib;
+        config.image_disk = Some(erofs_disk);
+        config.cache_disk = cs.cache_disk.as_ref().map(|_| vm_dir.join(CACHE_DISK_FILE));
+        config.network = NetworkMode::Nat;
+        config.console_log = Some(vm_dir.join("console.log"));
+        config.rosetta = manifest.rosetta;
+        config.balloon = true;
+        config.multi_share_tag = Some("graviton".into());
+        config.shares = vec![
+            SharedDirectory { host_path: self.blobs.root().to_path_buf(), tag: "blobs".into(), read_only: true },
+            SharedDirectory { host_path: cs.volumes[0].source.clone(), tag: "v0".into(), read_only: false },
+        ];
+        config.switch_port = Some(port.vm_fd());
+        config.identity = Some(identity.clone());
+
+        let vm = Arc::new(AppleHypervisor::new().restore_vm(&config, &tpl_dir.join("state.vzsave"))?);
+        let fd = vm.connect(AGENT_VSOCK_PORT).context("connecting to restored warm VM agent")?;
+        let agent = Arc::new(Mutex::new(File::from(fd)));
+        let mut events = Events::new(BufReader::new(agent.lock().unwrap().try_clone()?));
+        match events.next()? {
+            AgentEvent::Ready { .. } => {}
+            other => {
+                let _ = vm.kill();
+                bail!("expected ready from warm restored agent, got {other:?}");
+            }
+        }
+        send(&agent, &AgentRequest::SetClock { now_secs: now_secs() })?;
+        match events.next()? {
+            AgentEvent::Done => {}
+            other => {
+                let _ = vm.kill();
+                bail!("setting clock on restored warm VM: {other:?}");
+            }
+        }
+        send(&agent, &AgentRequest::RemountShare {
+            container: cid.to_string(),
+            alias_from: Some(manifest.source_container_id.clone()),
+            tag: "v0".into(),
+            target: "/workspace".into(),
+        })?;
+        match events.next()? {
+            AgentEvent::Done => {}
+            AgentEvent::Error { message } => {
+                let _ = vm.kill();
+                bail!("remounting /workspace on restored warm VM: {message}");
+            }
+            other => {
+                let _ = vm.kill();
+                bail!("unexpected remount answer on restored warm VM: {other:?}");
+            }
+        }
+
+        let paused = Arc::new(AtomicBool::new(false));
+        let policy = Arc::new(RwLock::new(ContainerNetworkPolicy {
+            egress: cs.egress.clone(),
+            chaos: cs.chaos,
+            hardware_isolated: false,
+        }));
+        self.running.lock().unwrap().insert(
+            cid.to_string(),
+            Running {
+                name: name.to_string(),
+                project: cs.project.clone(),
+                service: cs.service.clone(),
+                dns_aliases: cs.dns_aliases.clone(),
+                networks: cs.networks.clone(),
+                vm: Arc::clone(&vm),
+                agent: Arc::clone(&agent),
+                paused: Arc::clone(&paused),
+                pid: None,
+                ip: None,
+                dns: false,
+                forwards: vec![],
+                healthcheck: None,
+                port: Some(port),
+                _snapshot: None,
+                vm_identity: Some(identity),
+                _warm_lease: Some(lease),
+                network_policy: policy,
+                xray_watcher_started: Arc::new(AtomicBool::new(false)),
+                egress_bridge_started: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        let updated = self
+            .store
+            .lock()
+            .unwrap()
+            .update(cid, |c| {
+                c.status = ContainerStatus::Running;
+                c.started_at = Some(now_secs());
+            })
+            .ok_or_else(|| anyhow!("container {cid} disappeared"))?;
+        self.save();
+        self.log(cid, LogLevel::Info, LogStream::System, format!("VM restored from warm .vzsave template `{}`", manifest.key));
+
+        let engine = Arc::clone(self);
+        let owned_id = cid.to_string();
+        std::thread::Builder::new().name(format!("warm-{cid}")).spawn(move || {
+            let _ = vm.wait_stopped(Duration::from_secs(86_400));
+            engine.running.lock().unwrap().remove(&owned_id);
+            engine.stopping.lock().unwrap().remove(&owned_id);
+            engine.store.lock().unwrap().update(&owned_id, |c| {
+                if c.status == ContainerStatus::Running || c.status == ContainerStatus::Paused {
+                    c.status = ContainerStatus::Exited;
+                    c.exit_code = Some(0);
+                }
+            });
+            engine.save();
+        })?;
+
+        Ok(updated)
+    }
+
+/// Quiesce a container's `/dev/vdc` cache disk (`/run/cache`) and APFS-clone it to `dest`.
+    pub fn save_cache_disk(self: &Arc<Self>, key: &str, dest: &Path) -> Result<u64> {
+        validate_cache_disk_path(dest)?;
+        let src = self.store.lock().unwrap().container(key)?.clone();
+        let src_cache = paths::vms_dir().join(&src.id).join(CACHE_DISK_FILE);
+        if !src_cache.is_file() {
+            bail!("container `{}` has no /cache disk attached", src.name);
+        }
+        struct PauseGuard<'a> {
+            engine: &'a Engine,
+            id: String,
+            active: bool,
+        }
+        impl Drop for PauseGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = self.engine.unpause(&self.id);
+                }
+            }
+        }
+        let mut resume_guard = PauseGuard { engine: self, id: src.id.clone(), active: false };
+        if src.status == ContainerStatus::Running {
+            match self.agent_call(&src.id, |_| AgentRequest::SyncFs)? {
+                AgentEvent::Synced => {}
+                AgentEvent::Error { message } => bail!("syncing cache disk on `{}`: {message}", src.name),
+                other => bail!("unexpected sync response: {other:?}"),
+            }
+            self.pause(&src.id)?;
+            resume_guard.active = true;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = dest.with_extension(format!("{}.tmp", std::process::id()));
+        clone_sparse_file(&src_cache, &tmp)?;
+        fs::rename(&tmp, dest)?;
+        if resume_guard.active {
+            resume_guard.active = false;
+            self.unpause(&src.id)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(fs::metadata(dest).map_or(0, |m| m.blocks() * 512))
+        }
+        #[cfg(not(unix))]
+        Ok(fs::metadata(dest).map_or(0, |m| m.len()))
     }
 
     pub fn list_warm_templates(&self) -> Vec<WarmTemplateInfo> {
@@ -2446,6 +2753,9 @@ impl Engine {
             disk_source_id: has_disk.then_some(manifest.source_id.clone()),
             egress: manifest.egress,
             chaos: manifest.chaos,
+            cache_disk: None,
+            cache_mount: None,
+            saveable: false,
         };
 
         let summary = ContainerSummary {
@@ -2817,6 +3127,9 @@ impl Engine {
             .context("preparing read-only image disk")?;
         let mut config = VmConfig::new(guest.join("vmlinux"), guest.join("initrd.img"), container_disk(&vm_dir)?);
         config.image_disk = Some(erofs_disk);
+        if let Some(cache_src) = &spec.cache_disk {
+            config.cache_disk = Some(prepare_cache_disk(&vm_dir, cache_src)?);
+        }
         config.cpus = spec.cpus;
         config.memory_mib = spec.memory_mib;
         let hardware_isolated = spec.egress.is_restricted();
@@ -2844,9 +3157,17 @@ impl Engine {
             self.switch.set_port_chaos(port.id(), spec.chaos);
         }
         config.switch_port = Some(port.vm_fd());
-        let (vm, snapshot_lease, from_snapshot) = match self.snapshots.try_restore(&config)? {
-            Some((restored, lease)) => (Arc::new(restored), Some(lease), true),
-            None => (Arc::new(AppleHypervisor::new().boot_vm(&config).context("booting the container's VM")?), None, false),
+        let (vm, snapshot_lease, vm_identity, from_snapshot) = match self.snapshots.try_restore(&config)? {
+            Some((restored, lease, identity)) => (Arc::new(restored), Some(lease), Some(identity), true),
+            None if spec.saveable && !hardware_isolated => {
+                let ident = deterministic_vm_identity(id);
+                config.identity = Some(ident.clone());
+                let booted = AppleHypervisor::new()
+                    .boot_vm_saveable(&config)
+                    .context("booting the saveable container VM")?;
+                (Arc::new(booted), None, Some(ident), false)
+            }
+            None => (Arc::new(AppleHypervisor::new().boot_vm(&config).context("booting the container's VM")?), None, None, false),
         };
         let fd = vm.connect(AGENT_VSOCK_PORT).context("connecting to the guest agent")?;
         let agent = Arc::new(Mutex::new(File::from(fd)));
@@ -2881,6 +3202,8 @@ impl Engine {
                 healthcheck: None,
                 port: Some(port),
                 _snapshot: snapshot_lease,
+                vm_identity,
+                _warm_lease: None,
                 network_policy: Arc::clone(&policy),
                 xray_watcher_started: Arc::clone(&xray_watcher_started),
                 egress_bridge_started: Arc::clone(&egress_bridge_started),
@@ -2896,6 +3219,10 @@ impl Engine {
         let host_name = spec.hostname.clone().unwrap_or_else(|| name.clone());
 
         let fork_from = spec.disk_source_id.clone();
+        let cache_mount = config
+            .cache_disk
+            .as_ref()
+            .map(|_| spec.cache_mount.clone().unwrap_or_else(|| "/cache".into()));
         send(&agent, &AgentRequest::Prepare {
             container: id.into(),
             layers: spec.image.layers.iter().map(|l| l.digest.clone()).collect(),
@@ -2904,6 +3231,7 @@ impl Engine {
             hostname: Some(host_name.clone()),
             now_secs: from_snapshot.then(now_secs),
             fork_from: fork_from.clone(),
+            cache_mount,
         })?;
         let (files, unpack_ms, ip, reused, dns) = match events.next()? {
             AgentEvent::Prepared { files, ms, ip, reused, dns, .. } => (files, ms, ip, reused, dns),
@@ -2941,7 +3269,13 @@ impl Engine {
             ),
         );
         if !from_snapshot {
-            self.snapshots.maybe_warm_background(self.blobs.root().to_path_buf(), spec.cpus, spec.memory_mib, rosetta);
+            self.snapshots.maybe_warm_background(
+                self.blobs.root().to_path_buf(),
+                spec.cpus,
+                spec.memory_mib,
+                rosetta,
+                config.cache_disk.is_some(),
+            );
         }
 
         // Publish ports: TCP uses vsock DialTcp (bypassing host Local Network Privacy),
@@ -5007,6 +5341,9 @@ fn extract_linux_version(bytes: &[u8]) -> Option<String> {
 
 /// The file a VM's scratch disk lives in, beside its console log.
 pub(crate) const SCRATCH_DISK: &str = "disk.img";
+/// The file a VM's optional ext4 build-cache disk (`/dev/vdc`) lives in.
+pub(crate) const CACHE_DISK_FILE: &str = "cache.img";
+const CACHE_DISK_BYTES: u64 = 64 << 30;
 
 const GVSP_MAGIC: &[u8; 8] = b"GVSP\x01\x00\x00\x00";
 
@@ -5096,6 +5433,22 @@ struct WarmTemplateManifest {
     source_container_id: String,
     spec: ContainerSpec,
     created_at: i64,
+    #[serde(default)]
+    has_vm_state: bool,
+    #[serde(default)]
+    has_cache_disk: bool,
+    #[serde(default)]
+    cpus: u32,
+    #[serde(default)]
+    memory_mib: u64,
+    #[serde(default)]
+    rosetta: bool,
+    #[serde(default)]
+    guest_fingerprint: String,
+    #[serde(default)]
+    nat_mac: Option<String>,
+    #[serde(default)]
+    switch_mac: Option<String>,
 }
 
 fn validate_checkpoint_key(key: &str) -> Result<String> {
@@ -5279,6 +5632,52 @@ pub(crate) fn container_disk(dir: &Path) -> Result<PathBuf> {
         return Ok(path);
     }
     scratch_disk(dir)
+}
+
+fn validate_cache_disk_path(path: &Path) -> Result<()> {
+    validate_bundle_dir(path)?;
+    for prefix in ["/System", "/usr", "/bin", "/sbin", "/etc", "/private/etc", "/dev"] {
+        if path.starts_with(prefix) {
+            bail!("refusing system path for cache disk: {}", path.display());
+        }
+    }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("cache disk path cannot be a symlink: {}", path.display());
+    }
+    Ok(())
+}
+
+/// Prepare `vm_dir/cache.img` (`/dev/vdc`): clone an existing ext4 cache disk via APFS `clonefile`,
+/// or instantiate a fresh fixed-geometry 64 GiB sparse ext4 disk when `src` does not exist yet.
+fn prepare_cache_disk(vm_dir: &Path, src: &Path) -> Result<PathBuf> {
+    validate_cache_disk_path(src)?;
+    fs::create_dir_all(vm_dir)?;
+    let dst = vm_dir.join(CACHE_DISK_FILE);
+    if src.is_file() {
+        clone_sparse_file(src, &dst).with_context(|| format!("cloning cache disk from {}", src.display()))?;
+    } else if let Some(tpl) = ensure_ext4_template()? {
+        clone_sparse_file(&tpl, &dst).with_context(|| format!("cloning ext4 template to {}", dst.display()))?;
+    } else {
+        let _ = fs::remove_file(&dst);
+        let f = File::create(&dst).with_context(|| format!("creating {}", dst.display()))?;
+        f.set_len(CACHE_DISK_BYTES).with_context(|| format!("sizing {}", dst.display()))?;
+    }
+    if fs::metadata(&dst)?.len() != CACHE_DISK_BYTES {
+        let f = fs::OpenOptions::new().write(true).open(&dst)?;
+        f.set_len(CACHE_DISK_BYTES)?;
+    }
+    Ok(dst)
+}
+
+fn deterministic_vm_identity(id: &str) -> VmIdentity {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    let (b0, b1, b2) = (digest[0], digest[1], digest[2]);
+    VmIdentity {
+        machine_id: AppleHypervisor::new_machine_id(),
+        nat_mac: Some(format!("02:47:73:{b0:02x}:{b1:02x}:{b2:02x}")),
+        switch_mac: Some(format!("06:47:73:{b0:02x}:{b1:02x}:{b2:02x}")),
+    }
 }
 
 /// What a container's disk takes on the Mac's disk (allocated blocks, not its size).
@@ -5750,6 +6149,7 @@ mod tests {
             rt: rt.handle().clone(),
             state_path: state_path.clone(),
             tunnels: Arc::new(crate::migrate::TunnelManager::default()),
+            warm_template_leases: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let created = engine.create_network("frontend", false, BTreeMap::from([("tier".into(), "web".into())])).unwrap();
@@ -5818,6 +6218,9 @@ mod tests {
             disk_source_id: None,
             egress: EgressPolicy::default(),
             chaos: ChaosProfile::default(),
+            cache_disk: None,
+            cache_mount: None,
+            saveable: false,
         });
 
         engine.connect_network("frontend", "web").unwrap();
@@ -5960,5 +6363,39 @@ mod tests {
         assert!(validate_checkpoint_key("../escape").is_err());
         assert!(validate_checkpoint_key("-flag").is_err());
         assert!(validate_checkpoint_key("a/b").is_err());
+    }
+
+    #[test]
+    fn warm_template_manifest_v1_compat_and_cache_disk_prep() {
+        let v1_json = br#"{
+            "version": 1,
+            "key": "k1",
+            "image_ref": "rust:1.85",
+            "source_container_id": "abc",
+            "spec": {
+                "image": {"reference":"rust:1.85","manifest_digest":"sha256:a","config_digest":"sha256:b","layers":[],"architecture":"arm64","pulled_at":1},
+                "argv": ["sh"],
+                "env": [],
+                "cwd": "/",
+                "user": null,
+                "cpus": 2,
+                "memory_mib": 1024
+            },
+            "created_at": 100
+        }"#;
+        let parsed: WarmTemplateManifest = serde_json::from_slice(v1_json).unwrap();
+        assert_eq!(parsed.version, 1);
+        assert!(!parsed.has_vm_state);
+        assert!(!parsed.has_cache_disk);
+
+        let dir = PathBuf::from(format!("/tmp/graviton-cache-test-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(prepare_cache_disk(&dir, Path::new("/etc/passwd")).is_err());
+        assert!(prepare_cache_disk(&dir, Path::new("../escape.img")).is_err());
+        let src = dir.join("repo-cache.img");
+        let dst = prepare_cache_disk(&dir.join("vm"), &src).unwrap();
+        assert!(dst.is_file());
+        assert_eq!(fs::metadata(&dst).unwrap().len(), CACHE_DISK_BYTES);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
