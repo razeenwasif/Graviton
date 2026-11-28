@@ -275,8 +275,22 @@ pub fn prune(engine: &Engine, spec: &PruneSpec) -> Result<PruneReport> {
 
     if !spec.dry_run {
         remove_stale_builds(&paths::support_dir().join("builds"));
+        remove_stale_ci_workspaces(&paths::support_dir().join("ci-workspaces"));
     }
     Ok(report)
+}
+
+/// Stale remote CI workspaces left behind by crashed burst coordinators (>24 h).
+fn remove_stale_ci_workspaces(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
+    for e in entries.flatten() {
+        let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|m| now.duration_since(m).ok()).is_some_and(|a| a >= Duration::from_secs(86_400));
+        if old {
+            let p = e.path();
+            let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+        }
+    }
 }
 
 /// Build folders and uploads left by builds that crashed or were interrupted.

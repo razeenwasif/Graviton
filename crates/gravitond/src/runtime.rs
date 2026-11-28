@@ -5862,6 +5862,210 @@ pub(crate) fn validate_user_network_name(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
+const MAX_CI_WORKSPACE_ARCHIVE_B64: usize = 96 * 1024 * 1024;
+const MAX_CI_WORKSPACE_UNCOMPRESSED: u64 = 256 * 1024 * 1024;
+const MAX_CI_WORKSPACE_FILES: u64 = 50_000;
+const MAX_CI_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn ci_workspaces_dir() -> PathBuf {
+    paths::support_dir().join("ci-workspaces")
+}
+
+fn validate_ci_workspace_name(name: &str) -> Result<&str> {
+    if name.is_empty()
+        || name.len() > 128
+        || name == "."
+        || name == ".."
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        bail!("invalid CI workspace name {name:?}");
+    }
+    Ok(name)
+}
+
+fn validate_clean_rel_path(path: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(s) => out.push(s),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("unsafe path component in {:?}", path);
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        bail!("empty path in archive");
+    }
+    Ok(out)
+}
+
+fn resolve_within_root(root: &Path, base_rel: &Path, target: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    if target.is_absolute() {
+        bail!("absolute symlink target {:?}", target);
+    }
+    let mut parts: Vec<std::ffi::OsString> = base_rel
+        .parent()
+        .map(|p| p.components().filter_map(|c| match c { Component::Normal(s) => Some(s.to_os_string()), _ => None }).collect())
+        .unwrap_or_default();
+    for c in target.components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(s) => parts.push(s.to_os_string()),
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    bail!("link target escapes workspace root: {:?}", target);
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => bail!("unsafe link target {:?}", target),
+        }
+    }
+    let mut out = root.to_path_buf();
+    for p in parts {
+        out.push(p);
+    }
+    Ok(out)
+}
+
+fn upload_ci_workspace_at(base_dir: &Path, name: &str, tar_gz_base64: &str) -> Result<(String, u64, u64)> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+
+    let name = validate_ci_workspace_name(name)?;
+    if tar_gz_base64.len() > MAX_CI_WORKSPACE_ARCHIVE_B64 {
+        bail!("workspace archive exceeds max payload size");
+    }
+    let gz_bytes = base64::engine::general_purpose::STANDARD
+        .decode(tar_gz_base64.trim())
+        .context("decoding workspace archive base64")?;
+    fs::create_dir_all(base_dir)?;
+    let stage = base_dir.join(format!(".tmp-{name}-{}", new_id()));
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage)?;
+
+    let res = (|| -> Result<(u64, u64)> {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&gz_bytes[..]));
+        let mut files: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let rel = match validate_clean_rel_path(&entry.path()?) {
+                Ok(p) => p,
+                Err(_) if entry.path().ok().is_some_and(|p| p == Path::new(".")) => continue,
+                Err(e) => return Err(e),
+            };
+            let etype = entry.header().entry_type();
+            let dst = stage.join(&rel);
+            if etype.is_dir() {
+                fs::create_dir_all(&dst)?;
+            } else if etype.is_file() {
+                files += 1;
+                if files > MAX_CI_WORKSPACE_FILES {
+                    bail!("workspace archive exceeds max file count ({MAX_CI_WORKSPACE_FILES})");
+                }
+                let size = entry.header().size()?;
+                total_bytes = total_bytes.saturating_add(size);
+                if total_bytes > MAX_CI_WORKSPACE_UNCOMPRESSED {
+                    bail!("workspace archive exceeds max uncompressed size");
+                }
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut f = fs::File::create(&dst)?;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = entry.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    use std::io::Write as _;
+                    f.write_all(&buf[..n])?;
+                }
+                if let Ok(mode) = entry.header().mode() {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode & 0o777));
+                }
+            } else if etype.is_symlink() {
+                let target = entry.link_name()?.ok_or_else(|| anyhow!("symlink missing target"))?;
+                let _ = resolve_within_root(&stage, &rel, &target)?;
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                std::os::unix::fs::symlink(target.as_ref(), &dst)?;
+            } else if etype.is_hard_link() {
+                let target = entry.link_name()?.ok_or_else(|| anyhow!("hardlink missing target"))?;
+                let resolved = resolve_within_root(&stage, Path::new(""), target.as_ref())?;
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::hard_link(resolved, &dst)?;
+            } else {
+                bail!("disallowed special file type in workspace archive: {etype:?}");
+            }
+        }
+        Ok((files, total_bytes))
+    })();
+
+    let (files, bytes) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+    };
+
+    let dest = base_dir.join(name);
+    let _ = fs::remove_dir_all(&dest);
+    fs::rename(&stage, &dest)?;
+    Ok((dest.display().to_string(), files, bytes))
+}
+
+fn remove_ci_workspace_at(base_dir: &Path, name: &str) -> Result<()> {
+    let name = validate_ci_workspace_name(name)?;
+    let dest = base_dir.join(name);
+    if dest.exists() {
+        fs::remove_dir_all(&dest)?;
+    }
+    Ok(())
+}
+
+fn download_ci_artifact_at(base_dir: &Path, workspace: &str, rel_path: &str) -> Result<String> {
+    use base64::Engine as _;
+    let ws_name = validate_ci_workspace_name(workspace)?;
+    let clean_rel = validate_clean_rel_path(Path::new(rel_path))?;
+    let ws_root = base_dir.join(ws_name);
+    let canon_root = ws_root.canonicalize().with_context(|| format!("workspace {ws_name} not found"))?;
+    let canon_file = canon_root.join(clean_rel).canonicalize().with_context(|| format!("artifact {rel_path} not found"))?;
+    if !canon_file.starts_with(&canon_root) {
+        bail!("artifact path escapes workspace");
+    }
+    let meta = fs::metadata(&canon_file)?;
+    if !meta.is_file() {
+        bail!("artifact {rel_path} is not a regular file");
+    }
+    if meta.len() > MAX_CI_ARTIFACT_BYTES {
+        bail!("artifact {rel_path} exceeds 64 MiB download limit");
+    }
+    let bytes = fs::read(&canon_file)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+impl Engine {
+    pub fn upload_ci_workspace(&self, name: &str, tar_gz_base64: &str) -> Result<(String, u64, u64)> {
+        upload_ci_workspace_at(&ci_workspaces_dir(), name, tar_gz_base64)
+    }
+
+    pub fn remove_ci_workspace(&self, name: &str) -> Result<()> {
+        remove_ci_workspace_at(&ci_workspaces_dir(), name)
+    }
+
+    pub fn download_ci_artifact(&self, workspace: &str, rel_path: &str) -> Result<String> {
+        download_ci_artifact_at(&ci_workspaces_dir(), workspace, rel_path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6396,6 +6600,67 @@ mod tests {
         let dst = prepare_cache_disk(&dir.join("vm"), &src).unwrap();
         assert!(dst.is_file());
         assert_eq!(fs::metadata(&dst).unwrap().len(), CACHE_DISK_BYTES);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ci_workspace_upload_artifact_and_security_validation() {
+        use base64::Engine as _;
+        type TarGzBuilder = tar::Builder<flate2::write::GzEncoder<Vec<u8>>>;
+        let dir = PathBuf::from(format!("/tmp/graviton-ciws-test-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        fn pack(build: fn(&mut TarGzBuilder)) -> String {
+            let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            build(&mut tar);
+            let bytes = tar.into_inner().unwrap().finish().unwrap();
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        }
+
+        // 1. Valid upload & artifact download.
+        let valid_b64 = pack(|tar| {
+            let mut hdr = tar::Header::new_gnu();
+            let payload = b"artifact-bytes";
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "out/result.txt", &payload[..]).unwrap();
+        });
+        let (ws_path, files, bytes) = upload_ci_workspace_at(&dir, "r1-j1", &valid_b64).unwrap();
+        assert!(Path::new(&ws_path).join("out/result.txt").is_file());
+        assert_eq!(files, 1);
+        assert_eq!(bytes, 14);
+        let downloaded = download_ci_artifact_at(&dir, "r1-j1", "out/result.txt").unwrap();
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(downloaded).unwrap(), b"artifact-bytes");
+
+        // 2. Rejects traversal in workspace name and artifact path.
+        assert!(upload_ci_workspace_at(&dir, "../escape", &valid_b64).is_err());
+        assert!(download_ci_artifact_at(&dir, "r1-j1", "../escape").is_err());
+
+        // 3. Rejects tar-slip and escaping symlink entries cleanly.
+        let bad_slip = pack(|tar| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            hdr.set_cksum();
+            tar.append_link(&mut hdr, "link", "../../etc/passwd").unwrap();
+        });
+        assert!(upload_ci_workspace_at(&dir, "r1-badlink", &bad_slip).is_err());
+
+        let bad_fifo = pack(|tar| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Fifo);
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "pipe", std::io::empty()).unwrap();
+        });
+        assert!(upload_ci_workspace_at(&dir, "r1-badfifo", &bad_fifo).is_err());
+
+        remove_ci_workspace_at(&dir, "r1-j1").unwrap();
+        assert!(!Path::new(&ws_path).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -35,7 +35,7 @@ const AUTH_MAX_FAILURES: u32 = 5;
 const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 const MAX_TRACKED_IPS: usize = 1024;
 const MAX_PREAUTH_LINE: usize = 16 * 1024;
-const MAX_LINE: usize = 1 << 20;
+const MAX_LINE: usize = 64 * 1024 * 1024;
 const MAX_CONCURRENT_PREAUTH: usize = 32;
 const MAX_CONCURRENT_SESSIONS: usize = 64;
 /// No 0/O, 1/I/L: easy to read off a screen and type on a phone.

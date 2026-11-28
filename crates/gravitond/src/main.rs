@@ -1403,6 +1403,17 @@ pub(crate) async fn handle(request: Request, backend: &Backend) -> Response {
                     Request::SaveCacheDisk { id, dest } => Response::CacheDiskSaved {
                         size_bytes: engine.save_cache_disk(&id, std::path::Path::new(&dest))?,
                     },
+                    Request::UploadWorkspace { name, tar_gz_base64 } => {
+                        let (path, files, bytes) = engine.upload_ci_workspace(&name, &tar_gz_base64)?;
+                        Response::WorkspaceUploaded { path, files, bytes }
+                    }
+                    Request::RemoveWorkspace { name } => {
+                        engine.remove_ci_workspace(&name)?;
+                        Response::WorkspaceRemoved { name }
+                    }
+                    Request::DownloadArtifact { workspace, path } => Response::ArtifactData {
+                        bytes_base64: engine.download_ci_artifact(&workspace, &path)?,
+                    },
                     Request::ListWarmTemplates => Response::WarmTemplates(engine.list_warm_templates()),
                     Request::DeleteWarmTemplate { key } => {
                         Response::WarmTemplateDeleted { key: engine.delete_warm_template(&key)? }

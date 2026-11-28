@@ -1874,6 +1874,12 @@ pub enum Request {
     },
     /// Quiesce a container's `/cache` disk (`/dev/vdc`) and APFS-clone it to `dest`.
     SaveCacheDisk { id: String, dest: String },
+    /// Upload a gzip-compressed workspace archive to `<support_dir>/ci-workspaces/<name>` for remote CI execution.
+    UploadWorkspace { name: String, tar_gz_base64: String },
+    /// Delete a previously uploaded remote CI workspace folder.
+    RemoveWorkspace { name: String },
+    /// Read a single artifact file inside an uploaded remote CI workspace as base64.
+    DownloadArtifact { workspace: String, path: String },
     /// List saved warm CI templates.
     ListWarmTemplates,
     /// Remove a saved warm CI template.
@@ -2040,6 +2046,9 @@ pub enum Response {
     WarmTemplates(Vec<WarmTemplateInfo>),
     WarmTemplateDeleted { key: String },
     CacheDiskSaved { size_bytes: u64 },
+    WorkspaceUploaded { path: String, files: u64, bytes: u64 },
+    WorkspaceRemoved { name: String },
+    ArtifactData { bytes_base64: String },
     MigrationReady(MigrationPrepareResult),
     MigrationArchive(MigrationBundleInfo),
     MigrationImported(ContainerSummary),
@@ -3374,6 +3383,9 @@ mod tests {
                 cache_mount: Some("/cache".into()),
             },
             Request::SaveCacheDisk { id: "ntr-2".into(), dest: "/tmp/saved-cache.img".into() },
+            Request::UploadWorkspace { name: "r1-j2".into(), tar_gz_base64: "H4sI".into() },
+            Request::RemoveWorkspace { name: "r1-j2".into() },
+            Request::DownloadArtifact { workspace: "r1-j2".into(), path: "dist/app".into() },
             Request::ListWarmTemplates,
             Request::DeleteWarmTemplate { key: "warm-rust-1".into() },
         ] {
@@ -3397,6 +3409,13 @@ mod tests {
             created_at: 1_700_000_001,
         };
         assert_eq!(decode_line::<Response>(&encode_line(&Response::WarmTemplateSaved(wt.clone()))).unwrap(), Response::WarmTemplateSaved(wt));
+        for resp in [
+            Response::WorkspaceUploaded { path: "/tmp/ws".into(), files: 3, bytes: 1024 },
+            Response::WorkspaceRemoved { name: "r1-j2".into() },
+            Response::ArtifactData { bytes_base64: "aGVsbG8=".into() },
+        ] {
+            assert_eq!(decode_line::<Response>(&encode_line(&resp)).unwrap(), resp);
+        }
     }
 
     #[test]
