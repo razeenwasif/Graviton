@@ -381,10 +381,10 @@
     </div>
     <p class="lede">Where Graviton stands, the order we build the rest in, how the pieces fit together, and how to run it. Graviton runs each Linux container in its own small VM on Apple's Virtualization.framework, with a Rust engine, a <code>grav</code> CLI, and SwiftUI apps for the Mac and iPhone. Each step's status updates here as it lands.</p>
     <div class="facts">
-      <span>master <b class="mono">8f00f96</b> · tag <b class="mono">v0.3.0</b> · 27 Nov · pushed to origin &amp; GitHub</span>
+      <span>master <b class="mono">f936be7</b> · tag <b class="mono">v0.3.0</b> · 29 Nov · pushed to origin &amp; GitHub</span>
       <span>origin on the server (mirrored to GitHub) · CI green</span>
       <span>Apple silicon · macOS 27</span>
-      <span>Updated <b>27 Nov</b>, after every piece of work</span>
+      <span>Updated <b>29 Nov</b>, after every piece of work</span>
     </div>
     <section class="vitals" aria-label="Vitals">
       <div class="vital paper">
@@ -1953,6 +1953,10 @@
       why: "Enable instant hibernation/thaw of branch-bound Compose stacks and sub-second warm-to-commit CI VMs keyed on lockfiles + service state.",
       covers: ["`StackHibernate` / `StackThaw` APIs binding `.vzsave` + cloned volumes to arbitrary workspace/branch keys with near-zero APFS overhead", "Content-addressed warm runner pool keyed on `(image, services, lockfile_hash)` that swaps the repo `virtiofs` mount before resuming exec", "Integration hooks consumed directly by `neutrinod` branch watchers and CI scheduler"],
       done: "hibernating/thawing a multi-service stack takes <1.5s and warm-to-commit CI templates shave setup overhead on cached lockfiles." },
+    { key: "ci-acceleration-graviton", phase: "synergy", title: "CI Acceleration: /dev/vdc Cache Disks, .vzsave Warm Templates & Remote Workspace RPCs", who: "Antigravity", size: "L", refs: ["6569dd0", "f936be7", "crates/gravitond/src/runtime.rs", "crates/graviton-agent/src/container.rs", "crates/graviton-proto/src/lib.rs"],
+      why: "Eliminate virtiofs small-file build bottlenecks, skip cold kernel/setup boots on CI warm templates, and enable multi-Mac Neutrino CI bursting over pinned TLS.",
+      covers: ["Guest-local sparse 64 GiB `/dev/vdc` ext4 cache disks (`cache_disk` / `cache_mount`, `0777` `/cache` auto-format, `SaveCacheDisk` syncfs + APFS CoW clone)", "WarmTemplateManifest v2 with real `.vzsave` RAM-snapshot save/restore (`save_warm_template` / `run_from_warm_template`) and live `remount_share` `/workspace` swap", "Remote CI RPCs (`UploadWorkspace`, `RemoveWorkspace`, `DownloadArtifact`) with 64 MiB authenticated TLS frames, tar-slip/symlink/device validation, and 24h `ci-workspaces` cleanup"],
+      done: "all 136+ workspace tests, clippy -D warnings, check-leaks, and live signed VM E2E pass (/dev/vdc persistence + 630.4 ms .vzsave warm restore)." },
     { key: "sandbox", phase: "next", title: "App sandbox and XPC", who: "You", size: "M", refs: ["App Store only"],
       why: "Only the App Store needs it; Developer ID distribution doesn't.",
       covers: ["The engine socket in an app group container or behind an XPC service", "Parked with Developer ID signing until distribution matters"],
@@ -2328,6 +2332,11 @@
         "status": "done",
         "updated": "2026-11-27T14:37:00+11:00",
         "note": "Completed in Wave 4: added branch-bound Compose stack checkpoints (HibernateStack / ThawStack / ListStackCheckpoints / DeleteStackCheckpoint + grav stack hibernate|thaw|ls|rm) and secret-free Warm-to-Commit CI templates (SaveWarmTemplate / RunFromWarmTemplate / ListWarmTemplates / DeleteWarmTemplate + grav warm-template save|ls|rm), plus GravitonKit models/wire/RPCs. Verified via cargo test/clippy, GravitonKit (56 tests), Release/Debug Xcode builds, and live VM E2E checks for both Compose stack volumes and warm template reuse."
+    },
+    "ci-acceleration-graviton": {
+        "status": "done",
+        "updated": "2026-11-29T07:25:00+11:00",
+        "note": "Shipped in 6569dd0 (Phase 2) and f936be7 (Phase 4): /dev/vdc ext4 cache disks + SaveCacheDisk, WarmTemplateManifest v2 .vzsave save/restore with remount_share (630.4 ms live VM restore), and UploadWorkspace/RemoveWorkspace/DownloadArtifact RPCs with strict archive validation and 64 MiB TLS framing. Verified via cargo test --workspace --locked, clippy -D warnings, check-leaks, and live signed VM E2E."
     }
 };
   var state = {}, loaded = false, readOnly = false;
