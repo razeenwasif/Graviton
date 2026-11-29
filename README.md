@@ -1,21 +1,74 @@
+<div align="center">
+
+<img src="design/icon-macos.svg" width="96" alt="Graviton icon" />
+
 # Graviton
 
-Native Linux containers for Apple Silicon macOS — one lightweight `Virtualization.framework` VM per container, paired with the `grav` CLI, Docker Engine REST API compatibility, and native SwiftUI apps for macOS and iOS.
+**Hardware-isolated Linux containers for Apple Silicon — one micro-VM per container, Docker compatible, native macOS & iOS apps.**
 
-**Requirements:** Apple Silicon (`arm64`) Mac running **macOS 15+** (optional iOS companion requires **iOS 18+**).  
-**Latest Release:** [`v0.3.0` on GitHub Releases](https://github.com/razeenwasif/Graviton/releases/latest)
+[![macOS 15+](https://img.shields.io/badge/macOS-15%2B-000000?style=flat-square&logo=apple&logoColor=white)](https://github.com/razeenwasif/Graviton/releases/latest)
+[![iOS 18+](https://img.shields.io/badge/iOS-18%2B-000000?style=flat-square&logo=apple&logoColor=white)](apps/iOS)
+[![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-arm64-7A89FF?style=flat-square)](scripts/kernel.config)
+[![Built with Rust & SwiftUI](https://img.shields.io/badge/Rust_%2B_SwiftUI-Virtualization.framework-4BC3F7?style=flat-square)](crates/)
+[![Latest Release](https://img.shields.io/github/v/release/razeenwasif/Graviton?style=flat-square&color=34D399)](https://github.com/razeenwasif/Graviton/releases/latest)
 
-## Highlights
+[Why Graviton](#why-graviton) · [Benchmarks](#measured-performance--footprint) · [Comparison](#how-graviton-compares) · [Installation](#installation) · [Quick Start](#quick-start) · [Architecture](#architecture--capabilities) · [Building from Source](#building-from-source--development)
 
-- **VM-isolated containers:** Each container runs inside its own hardware-virtualized VM via Apple's `Virtualization.framework` (`objc2-virtualization`).
-- **Ultra-lean Linux guest:** Purpose-built zero-module arm64 `Linux 6.12` kernel (`6.8 MiB`) and pure-Rust PID 1 initramfs (`554 KiB` compressed — no BusyBox or `mke2fs`).
-- **Instant shared EROFS + `overlayfs` roots:** OCI images compile once into read-only EROFS disks (`/dev/vdb`) shared across containers over an APFS-cloned sparse `ext4` writable upper layer (`/dev/vda`), with zero per-container layer unpacking.
-- **Adaptive host RAM reclaim:** Built-in `virtio-balloon` dynamically reclaims idle guest pages down to `64 MiB` minimum VM allocations.
-- **Fast cold starts & warm CI templates with `.vzsave` snapshots:** Lock-aware per-shape VM snapshot pool (up to 8 slots per `(cpus, memory, rosetta)` shape) plus `WarmTemplateManifest` v2 `.vzsave` RAM-snapshot save/restore (`save_warm_template` / `run_from_warm_template`) with live `remount_share` `/workspace` swap and guest-local sparse 64 GiB `/dev/vdc` ext4 cache disks (`cache_disk` / `save_cache_disk`).
-- **Multi-Mac bursting & live VM workflows:** Live VM forking (`grav fork` / `grav diff`), opt-in hypervisor X-Ray telemetry + host-enforced egress firewall (`grav xray` / `grav network-policy`), cross-Mac live teleportation (`grav migrate`), snapshot-on-fail debugging (`grav freeze`), branch-bound Compose stacks (`grav stack`), and remote CI workspace/artifact transfer (`UploadWorkspace` / `DownloadArtifact` / `RemoveWorkspace`) over pinned TLS.
-- **`linux/amd64` via Rosetta:** Seamless x86_64 execution through Apple Rosetta for Linux (`binfmt_misc` with `OCF` flags) when `--platform linux/amd64` is requested or required.
-- **Docker Compose & Docker API compatible:** Run multi-service `compose.yaml` stacks natively with `grav compose`, or point standard `docker`, Compose, Dev Containers, and Testcontainers at Graviton's Docker Engine REST API v1.47 socket.
-- **Native macOS & iOS apps:** Stratus-aligned pitch-black UI with command palette (`⌘K`), managing containers, live stats, logs, interactive terminals ([SwiftTerm](https://github.com/migueldeicaza/SwiftTerm)), files, volumes, networks, and macOS/iOS WidgetKit widgets locally or across paired Macs over pinned TLS.
+</div>
+
+---
+
+Graviton runs every Linux container inside its own hardware-virtualized Apple `Virtualization.framework` micro-VM (`objc2-virtualization`). Instead of crowding every container onto a single heavyweight VM, each container gets an isolated custom Linux 6.12 kernel, a pure-Rust PID 1 agent (`603 KiB` initramfs), zero-copy EROFS + APFS-cloned roots, Docker Engine REST API + Compose compatibility, cross-Mac live migration, and native macOS & iOS companion apps.
+
+---
+
+## Why Graviton
+
+- **Per-Container Hardware Isolation:** Every container boots its own dedicated VM with per-container PID/mount/UTS/IPC namespaces — no shared VM kernel between untrusted workloads or CI jobs.
+- **Zero-Unpack Storage + Persistent CI Cache Disks:** OCI layers compile once on the host into read-only EROFS disks (`/dev/vdb`) shared across containers underneath an APFS-`clonefile` sparse `ext4` upper layer (`/dev/vda`), plus optional persistent 64 GiB `/dev/vdc` cache disks (`cache_disk` / `save_cache_disk`).
+- **Sub-Second Starts & `.vzsave` Warm Snapshots:** A lock-aware per-shape `.vzsave` VM snapshot pool (up to 8 slots per CPU/memory/Rosetta tuple) and warm CI templates (`save_warm_template` / `run_from_warm_template`) with live `remount_share` `/workspace` hot-swapping bypass cold userland setup (`~630 ms` live restore).
+- **Live VM Time-Travel, Forking & Teleportation:** Fork running VMs (`grav fork`), export frozen RAM + overlay debug bundles on CI failures (`grav freeze` / `grav attach-frozen`), hibernate branch-bound Compose stacks (`grav stack`), and live-migrate running containers with TCP tunnels between paired Macs (`grav migrate`).
+- **Hypervisor X-Ray & Egress Firewall:** Inspect DNS/network/file/process telemetry from the host (`grav xray`) and enforce strict egress allowlists, offline sandboxing, and fault-injection chaos rules (`grav network-policy` / `--egress` / `--chaos-*`).
+- **Drop-In Docker API & Compose Compatibility:** Run `compose.yaml` stacks natively (`grav compose`) or point unmodified `docker`, Compose, VS Code Dev Containers, and Testcontainers at `docker.sock` via `eval "$(grav docker-env)"`.
+- **Seamless `linux/amd64` via Rosetta:** Transparent x86_64 execution through Apple Rosetta for Linux (`binfmt_misc` with `OCF` flags) whenever `--platform linux/amd64` is used.
+- **Native macOS, iOS & AI Integration:** Stratus pitch-black macOS & iOS apps (`⌘K` command palette, [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) PTY terminal, live stats, Compose Stacks, X-Ray, APNs alerts, WidgetKit widgets, remote paired Macs over pinned TLS), plus an embedded **Baryon AI (`⌥⌘I`)** panel with Touch ID–gated actions and standalone [`graviton-mcp`](docs/status.html) support.
+
+---
+
+## Measured Performance & Footprint
+
+Measured on Apple Silicon macOS (release / guest profile):
+
+| Component / Operation | Measurement | Notes |
+|---|---|---|
+| **Custom arm64 kernel (`vmlinux`)** | **6.8 MiB** | Linux 6.12 compiled from `scripts/kernel.config` with zero loadable modules |
+| **Rust guest initramfs (`initrd.img`)** | **~603 KiB** | Static Rust PID 1 `graviton-agent` (no BusyBox, no `mke2fs`) |
+| **Sparse writable disk template** | **112 KiB** | Sparse `64 GiB` ext4 image (`empty-disk.gvsp.gz`), APFS CoW cloned per container |
+| **Cold VM boot (vsock ready)** | **~270–293 ms** | `~321 ms` full boot-to-poweroff (`boot-check`) |
+| **Builder VM spin-up (`4 vCPU, 4 GiB`)** | **~340 ms** | Content-addressed Dockerfile step caching |
+| **Warm `.vzsave` template restore** | **~630 ms** | Live RAM restore + dynamic `/workspace` `remount_share` swap |
+| **Minimum idle VM RAM** | **64 MiB** | `virtio-balloon` reclaims unused guest memory automatically |
+
+---
+
+## How Graviton Compares
+
+| Capability | **Graviton** | Docker Desktop | OrbStack | Apple `container` |
+|---|---|---|---|---|
+| **Isolation boundary** | Dedicated micro-VM per container | Single shared Linux VM | Single shared Linux VM | Dedicated micro-VM per container |
+| **Per-container rootfs** | Shared EROFS + APFS CoW sparse ext4 | Shared VM overlayfs | Shared VM disk | Per-VM block image |
+| **VM RAM snapshot pool & `.vzsave` CI templates** | Built-in (`grav snapshot`, `warm-template`) | No | No | No |
+| **Live VM fork / freeze / branch Compose stacks** | Built-in (`fork`, `freeze`, `stack`) | No | No | No |
+| **Cross-Mac live migration & TCP tunnels** | Built-in (`grav migrate`, `--host`) | No | No | No |
+| **Hypervisor X-Ray telemetry & egress firewall** | Built-in (`grav xray`, `network-policy`) | Limited / Enterprise | Basic | No |
+| **Docker Engine REST API & Compose** | `docker.sock` (v1.47) + `grav compose` | Native | Native | No |
+| **Native macOS & iOS companion apps** | macOS + iOS + Lock/Home Widgets + Baryon AI | Desktop Electron app | macOS Swift app | CLI only |
+| **Rosetta `linux/amd64`** | Automatic via `binfmt_misc` | Rosetta | Rosetta | Rosetta |
+| **Cost / License** | Free, open source (Linux kernel GPL-2.0) | Free personal / Paid team | Free personal / Paid pro | Open source |
+
+---
+
+**Requirements:** Apple Silicon (`arm64`) Mac running **macOS 15+** (optional iOS companion requires **iOS 18+**).
 
 ---
 
@@ -69,7 +122,7 @@ grav completions fish > ~/.config/fish/completions/grav.fish
 
 ### Registry Authentication & Image Lifecycle
 
-Log in to Docker Hub, GHCR, or any OCI registry (Bearer or Basic auth) via CLI or **Settings (`⌘,`)**. Usernames are stored in `~/Library/Application Support/Graviton/registries.json` (`0600`) and credentials stay in your macOS login Keychain.
+Log in to Docker Hub, GHCR, or any OCI registry (Bearer or Basic auth) via CLI or **Settings (`⌘,`)**. Usernames live in `~/Library/Application Support/Graviton/registries.json` (`0600`) and credentials stay in your macOS login Keychain.
 
 ```bash
 grav login ghcr.io
@@ -94,10 +147,11 @@ grav run -d --name web --memory 64 -p 8080:8000 -v ~/site:/srv python:3.13-slim 
     python3 -m http.server 8000 --directory /srv
 curl localhost:8080
 
-# Hardened container on an isolated network
-grav run -d --name worker --read-only --cap-drop ALL --tmpfs /tmp --init --network app-net alpine sleep 3600
+# Hardened container on an isolated network with egress allowlist
+grav run -d --name worker --read-only --cap-drop ALL --tmpfs /tmp --init \
+    --network app-net --egress allow:api.github.com alpine sleep 3600
 
-# Inspect, execute, transfer files, pause, and clean up
+# Inspect, execute, fork, freeze, pause, and clean up
 grav ps -a
 grav logs -f web
 grav exec -it web sh
@@ -107,6 +161,9 @@ grav ls web /srv
 grav cat web /etc/os-release
 grav cp ./config.json web:/srv/            # copy local file/dir in (or `-` for tar stream)
 grav cp web:/srv/config.json ./config-out.json
+grav fork web web-canary                   # live-fork disk + running state
+grav freeze web -o web-debug.tar.gz        # export frozen VM + overlay + /workspace bundle
+grav xray web                              # inspect hypervisor DNS/net/file/proc telemetry
 grav inspect web
 grav pause web && grav unpause web
 grav stop web && grav rm web
@@ -114,7 +171,7 @@ grav stop web && grav rm web
 
 ### Building Images (`grav build`)
 
-Builds execute in a dedicated builder VM (4 vCPU, 4 GiB) with content-addressed step caching:
+Builds execute in a dedicated builder VM (`4 vCPU, 4 GiB`, `~340 ms` startup) with content-addressed step caching:
 
 ```bash
 grav build -t myapp .
@@ -123,7 +180,7 @@ grav build --secret id=token,env=API_TOKEN -t myapp .
 grav build --platform linux/arm64,linux/amd64 -t ghcr.io/me/myapp:1.0 .
 ```
 
-**Supported Dockerfile instructions & features:**
+**Supported Dockerfile instructions & features:**  
 `FROM` (multi-stage, `AS`, `ARG`s in `FROM`), `RUN` (`<<EOF` / `<<-EOF` heredocs, `#!` shebangs, inline shell heredocs, `--mount=type=cache|secret|bind|tmpfs`), `COPY` & `ADD` (local contexts, tarballs, heredocs, `ADD <http(s)://url>` with `--checksum`, wildcards, `--from`, `--chown`, `--chmod`, hard links preserved as tar links), `ONBUILD`, `HEALTHCHECK`, `CMD`, `ENTRYPOINT`, `SHELL`, `ENV`, `ARG`, `WORKDIR`, `USER`, `EXPOSE`, `LABEL`, `VOLUME`, `STOPSIGNAL`, and `.dockerignore`.  
 *(Not yet supported: Git repository build URLs.)*
 
@@ -140,7 +197,7 @@ grav compose config [--json]
 grav compose down -v
 ```
 
-Both the macOS and iOS apps group Compose services into collapsible **Stacks** with one-click Start, Stop, and Restart actions.
+Both the macOS and iOS apps group Compose services into collapsible **Stacks** with one-click Start, Stop, and Restart actions, and `grav stack` lets you hibernate and thaw stateful Compose stacks across Git branch switches.
 
 ### Docker Engine REST API (`docker.sock`)
 
@@ -159,13 +216,14 @@ Covers classic `POST /build` (`Builder-Version: 1`), `/_ping`, `/version`, `/inf
 ```bash
 grav df                         # breakdown of images, container disks, build cache, and snapshots
 grav rmi alpine                 # refuses to remove images referenced by containers
-grav prune                      # prune unreferenced build cache and layers (safety window: 10 min)
+grav prune                      # prune unreferenced build cache, snapshots, and ci-workspaces
 grav prune --images
 grav prune -a --dry-run
 
 grav snapshot status            # inspect cached .vzsave VM snapshots
 grav snapshot warm              # pre-warm snapshot slots
 grav snapshot clear             # drop cached snapshots (or disable via GRAVITON_NO_SNAPSHOTS=1)
+grav warm-template ls           # inspect CI warm-to-commit .vzsave templates
 ```
 
 ---
@@ -174,9 +232,9 @@ grav snapshot clear             # drop cached snapshots (or disable via GRAVITON
 
 ### VM, Kernel & Storage
 
-- **Custom Kernel & Rust Agent:** `scripts/build-kernel.sh` builds a zero-module `Linux 6.12` arm64 kernel (`scripts/kernel.config`, `6.8 MiB`) with `virtio`, `vsock`, `virtiofs`, `ext4`, `erofs`, `overlayfs`, `virtio-balloon`, `page_reporting`, and `binfmt_misc` compiled in. `initrd.img` (`554 KiB`) contains only the statically linked Rust `graviton-agent` binary as `/init`, handling pure-Rust `AF_PACKET` DHCPv4 + `NETLINK_ROUTE` networking, namespace setup, and zombie reaping (`PID 1`) without BusyBox or `mke2fs`.
+- **Custom Kernel & Rust Agent:** `scripts/build-kernel.sh` builds a zero-module `Linux 6.12` arm64 kernel (`scripts/kernel.config`, `6.8 MiB`) with `virtio`, `vsock`, `virtiofs`, `ext4`, `erofs`, `overlayfs`, `virtio-balloon`, `page_reporting`, and `binfmt_misc` compiled in. `initrd.img` (`~603 KiB`) contains only the statically linked Rust `graviton-agent` binary as `/init`, handling pure-Rust `AF_PACKET` DHCPv4 + `NETLINK_ROUTE` networking, namespace setup, and zombie reaping (`PID 1`) without BusyBox or `mke2fs`.
 - **Shared EROFS + `overlayfs` Storage & `/dev/vdc` Cache Disks:** OCI image layers compile once on the host (`crates/gravitond/src/erofs.rs`) into read-only uncompressed EROFS v1 images attached as `/dev/vdb`, mounted underneath an APFS-`clonefile`-cloned sparse `ext4` writable upper disk (`empty-disk.gvsp.gz`, `112 KiB`, up to `$GRAVITON_DISK_GIB`, default `64 GiB`) as `/dev/vda`. Containers can also attach an optional read-write `/dev/vdc` sparse ext4 cache disk (`cache_disk` / `cache_mount` on `RunSpec` and `RunFromWarmTemplate`, auto-formatted with `0777` permissions and persisted via `save_cache_disk` APFS CoW cloning).
-- **Snapshot Pool, `.vzsave` Warm CI Templates & Rosetta:** `gravitond` maintains up to 8 identity-unique `.vzsave` VM slots per `(cpus, memory, rosetta)` shape, restoring saved VM memory while dynamically re-binding `-v` directory shares, syncing UTC clocks, and invalidating stale block caches. CI warm templates (`save_warm_template` / `run_from_warm_template`) reuse the same `.vzsave` state + `/workspace` `remount_share` swap (`630 ms` live restore). Installing Apple Rosetta for Linux (`softwareupdate --install-rosetta`) enables `--platform linux/amd64` containers via `VZLinuxRosettaDirectoryShare` and `binfmt_misc` (`OCF` flags).
+- **Snapshot Pool, `.vzsave` Warm CI Templates & Rosetta:** `gravitond` maintains up to 8 identity-unique `.vzsave` VM slots per `(cpus, memory, rosetta)` shape, restoring saved VM memory while dynamically re-binding `-v` directory shares, syncing UTC clocks, and invalidating stale block caches. CI warm templates (`save_warm_template` / `run_from_warm_template`) reuse the same `.vzsave` state + `/workspace` `remount_share` swap (`~630 ms` live restore). Installing Apple Rosetta for Linux (`softwareupdate --install-rosetta`) enables `--platform linux/amd64` containers via `VZLinuxRosettaDirectoryShare` and `binfmt_misc` (`OCF` flags).
 - **Multi-Mac Remote Workspaces:** Over pinned TLS (`remote.rs`), paired hosts accept tar-slip/symlink/device-validated workspace uploads (`upload_workspace`, `remove_workspace`) under `ci-workspaces/` and canonicalized artifact downloads (`download_artifact`), pruned after 24 hours by `grav prune`.
 
 ### Networking & Security
@@ -192,6 +250,7 @@ grav snapshot clear             # drop cached snapshots (or disable via GRAVITON
   ```
 
 - **Scoped DNS & Port Publishing:** The guest DNS resolver (`127.0.0.11:53`) resolves containers and Compose service names/aliases (`<name>`, `<name>.graviton`) strictly within shared network boundaries, falling back to NAT DNS upstream. Publish TCP/UDP ports via `-p [IP:]HOST:CONTAINER[/tcp|udp]` (default `127.0.0.1`).
+- **Egress Firewall & Fault Injection (`grav network-policy`):** Enforce per-container host-side egress rules (`unrestricted`, `offline`, or `allow:host1,*.host2,10.0.0.0/8`) and deterministic latency, jitter, packet-loss, or bandwidth-cap policies live or at launch.
 - **Runtime Hardening:** Supports `--read-only` rootfs, `--cap-drop` / `--cap-add`, `--tmpfs`, `--shm-size`, `--ulimit`, `--init` (`docker-init`), `HEALTHCHECK` (`--health-*` / `--no-healthcheck`), PID/mount/UTS/IPC namespace isolation, `--restart no|on-failure|always` (exponential backoff `1s`–`60s`), bounded rotating logs (`10 MiB`), and compacted stats history.
 
 ### Remote Macs & iOS Companion
@@ -214,6 +273,7 @@ grav --host studio ps -a
 grav hosts use studio                                         # set default host (`local` switches back)
 grav hosts update studio 10.0.0.12                           # refresh saved endpoint/Bonjour metadata
 grav hosts
+grav offload status                                           # battery-aware remote offloading
 grav devices                                                  # inspect/revoke paired devices on server
 ```
 
@@ -230,7 +290,7 @@ xcrun devicectl device install app --device DEVICE_ID path/to/Graviton.app
 
 ### Optional AI Assistant
 
-GravitonMac includes an **Ask Fairy (`⌥⌘I`)** panel that connects over a private `0600` Unix socket (authenticated with a per-turn 64-hex token) to a local Fairy assistant if installed. It exposes **31 tools** covering engine status, container/stack lifecycle, exec, logs, stats, file transfer, image builds/registry ops, volumes, networks, snapshots, and disk pruning — with automatic secret redaction in `inspect` responses and a tiered Touch ID (`LocalAuthentication`) approval policy for state-mutating or destructive operations.
+GravitonMac includes an **Ask Baryon (`⌥⌘I`)** panel that connects over a private `0600` Unix socket (authenticated with a per-turn 64-hex token) to a local **Baryon** assistant (`~/Applications/Baryon.app`, bundle ID `dev.razeen.lyra`) if installed. It exposes **31 tools** covering engine status, container/stack lifecycle, exec, logs, stats, file transfer, image builds/registry ops, volumes, networks, snapshots, and disk pruning — with automatic secret redaction in `inspect` responses and a tiered Touch ID (`LocalAuthentication`) approval policy for state-mutating or destructive operations.
 
 ---
 
@@ -250,7 +310,7 @@ apps/
   Config/           Release, iOS, and local signing xcconfig templates
   GravitonKit/      Shared Swift package (models, socket/TLS client, demo engine, design tokens)
   Shared/           Cross-platform SwiftUI views and SwiftTerm terminal integration
-  Mac/              macOS app (menu bar, Stratus UI, command palette, containers, compose stacks, builds, volumes, networks, Fairy panel)
+  Mac/              macOS app (menu bar, Stratus UI, command palette, containers, compose stacks, builds, volumes, networks, AI panel)
   iOS/              iOS companion app (remote hosts, shell, stats, files, activity, APNs push alerts, deep links)
   Widget/           macOS & iOS WidgetKit extension (runtime status, container KPIs, Lock Screen widgets)
 scripts/
@@ -264,7 +324,7 @@ scripts/
 Casks/
   graviton.rb       Homebrew Cask definition
 design/             Graviton-cube app icon and menu bar vector sources + generator script
-docs/               Architecture & status overview page
+docs/               Architecture & live status dashboard
 ```
 
 ---
@@ -359,5 +419,5 @@ scripts/release.sh --adhoc        # local pipeline check without certificates
 - **iOS TestFlight distribution** (`GravitonIOS` via App Store Connect).
 - **BuildKit remote cache** (`--cache-from` / `--cache-to` for OCI registry build caching).
 - **Live resource updates** (hot `--cpus` and `--memory` adjustments on running containers).
-- **Fairy assistant tool parity** (`grav network`, `--shm-size`, and `--ulimit` parameters).
+- **Baryon assistant tool parity** (`grav network`, `--shm-size`, and `--ulimit` parameters).
 - **App Sandbox & XPC service** for optional Mac App Store distribution.
