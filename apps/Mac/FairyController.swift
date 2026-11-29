@@ -97,7 +97,7 @@ final class FairyController {
     private static let speakDefaultsKey = "graviton.fairy.speakReplies"
 
     var isOpen = false
-    var fairyName = "Fairy"
+    var fairyName = "Baryon"
     var fairyOnline = false
     var fairyInstalled = FairyPaths.isFairyInstalled
     var isAnswering = false

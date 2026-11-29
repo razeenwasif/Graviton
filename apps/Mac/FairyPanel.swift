@@ -133,7 +133,7 @@ struct FairyPanel: View {
                 Image(systemName: "xmark")
             }
             .buttonStyle(GIconButtonStyle())
-            .help("Close Fairy panel (⌥⌘I)")
+            .help("Close \(fairy.fairyName) panel (⌥⌘I)")
         }
         .padding(.horizontal, 16)
         .padding(.top, 20)
@@ -143,10 +143,10 @@ struct FairyPanel: View {
 
     private var statusLine: String {
         if fairy.pendingApproval != nil { return "Waiting for Touch ID approval" }
-        if fairy.isWaking { return "Waking Fairy in the background…" }
+        if fairy.isWaking { return "Waking \(fairy.fairyName) in the background…" }
         if fairy.isSpeaking { return "Speaking…" }
         if fairy.isAnswering { return "Working on \(fairy.activeHostDisplay)…" }
-        if !fairy.fairyInstalled { return "Fairy.app not found in ~/Applications" }
+        if !fairy.fairyInstalled { return "Baryon.app not found in ~/Applications" }
         return fairy.fairyOnline ? "Connected · Touch ID enabled" : "Ready (starts on first ask)"
     }
 
@@ -416,12 +416,12 @@ struct FairyPanel: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !fairy.fairyInstalled {
-                Text("Install Fairy.app into ~/Applications to connect.")
+                Text("Install Baryon.app into ~/Applications to connect.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(G.amber)
             }
             HStack(spacing: 8) {
-                GTextField("Ask Fairy to inspect or act…", text: $draft)
+                GTextField("Ask \(fairy.fairyName) to inspect or act…", text: $draft)
                     .focused($inputFocused)
                     .onSubmit { sendDraft() }
                     .disabled(fairy.isAnswering)
@@ -434,7 +434,7 @@ struct FairyPanel: View {
                         Image(systemName: "stop.fill")
                     }
                     .buttonStyle(.g(.danger, size: .regular))
-                    .help(fairy.isSpeaking ? "Stop speaking" : "Stop Fairy")
+                    .help(fairy.isSpeaking ? "Stop speaking" : "Stop \(fairy.fairyName)")
                 } else {
                     Button {
                         sendDraft()
@@ -443,7 +443,7 @@ struct FairyPanel: View {
                     }
                     .buttonStyle(.g(.primary, size: .regular))
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .help("Send to Fairy")
+                    .help("Send to \(fairy.fairyName)")
                 }
             }
         }

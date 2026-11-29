@@ -441,6 +441,9 @@ public struct FairyToolResponse: Encodable, Sendable {
 
 public enum FairyPaths {
     public static var bundleID: String {
+        if let override = ProcessInfo.processInfo.environment["GRAVITON_BARYON_BUNDLE_ID"], !override.isEmpty {
+            return override
+        }
         if let override = ProcessInfo.processInfo.environment["GRAVITON_FAIRY_BUNDLE_ID"], !override.isEmpty {
             return override
         }
@@ -449,7 +452,7 @@ public enum FairyPaths {
            !configured.contains("$(") {
             return configured
         }
-        return "dev.fairy.companion"
+        return "dev.razeen.lyra"
     }
 
     public static var fairySocketPath: String {
@@ -473,10 +476,18 @@ public enum FairyPaths {
         return URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Graviton/fairy-history.json")
     }
 
+    public static var installedAppPath: String? {
+        let candidates = [
+            NSHomeDirectory() + "/Applications/Baryon.app",
+            "/Applications/Baryon.app",
+            NSHomeDirectory() + "/Applications/Fairy.app",
+            "/Applications/Fairy.app",
+        ]
+        return candidates.first { FileManager.default.fileExists(atPath: $0) }
+    }
+
     public static var isFairyInstalled: Bool {
-        let userApp = NSHomeDirectory() + "/Applications/Fairy.app"
-        return FileManager.default.fileExists(atPath: userApp)
-            || FileManager.default.fileExists(atPath: "/Applications/Fairy.app")
+        installedAppPath != nil
     }
 }
 
@@ -818,12 +829,16 @@ public final class FairyLinkClient: @unchecked Sendable {
                         fd = existing
                     } else {
                         guard wakeIfNeeded, FairyPaths.isFairyInstalled else {
-                            throw EngineError.unreachable("Fairy isn't installed or running on this Mac.")
+                            throw EngineError.unreachable("Baryon isn't installed or running on this Mac.")
                         }
                         continuation.yield(.waking)
                         let open = Process()
                         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                        open.arguments = ["-g", "-b", FairyPaths.bundleID]
+                        if let appPath = FairyPaths.installedAppPath {
+                            open.arguments = ["-g", "-a", appPath]
+                        } else {
+                            open.arguments = ["-g", "-b", FairyPaths.bundleID]
+                        }
                         try? open.run()
                         open.waitUntilExit()
 
@@ -838,7 +853,7 @@ public final class FairyLinkClient: @unchecked Sendable {
                             try await Task.sleep(for: .milliseconds(250))
                         }
                         guard let connected = openedFD else {
-                            throw EngineError.unreachable("Fairy didn't start in time; open Fairy and try again.")
+                            throw EngineError.unreachable("Baryon didn't start in time; open Baryon and try again.")
                         }
                         fd = connected
                     }
@@ -870,7 +885,7 @@ public final class FairyLinkClient: @unchecked Sendable {
                         guard let env = try? JSONDecoder().decode(LinkEnvelope.self, from: line) else { continue }
                         switch env.type {
                         case "hello":
-                            continuation.yield(.hello(name: env.name ?? "Fairy"))
+                            continuation.yield(.hello(name: env.name ?? "Baryon"))
                         case "text":
                             continuation.yield(.text(env.text ?? ""))
                         case "done":

@@ -117,7 +117,7 @@ struct GravitonMacApp: App {
                 Button("Refresh") { Task { await store.refresh() } }
                     .keyboardShortcut("r")
 
-                Button(fairy.isOpen ? "Hide Fairy" : "Ask Fairy") {
+                Button(fairy.isOpen ? "Hide \(fairy.fairyName)" : "Ask \(fairy.fairyName)") {
                     withAnimation(.snappy(duration: 0.22)) { fairy.toggle() }
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
@@ -651,6 +651,6 @@ private struct FairySidebarButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help("Open or close the Fairy agent panel (⌥⌘I)")
+        .help("Open or close the \(fairy.fairyName) agent panel (⌥⌘I)")
     }
 }
