@@ -395,3 +395,49 @@ kbd { padding: 1px 6px; border: 1px solid var(--rule2); border-radius: 4px; font
   .slots i::after { opacity: .85; }
   .install-orbits b { offset-distance: 12%; }
 }
+
+/* ---------- borderless: no rules or outlines; surfaces and space do the separating ---------- */
+.cols { display: none; }
+kbd, .btn.ghost, .nav, .nav.scrolled, .family, .console, .cmds, .cmds button, .specs, .spec-grid > div,
+.sec, .idx span, .seg, .seg button, .iso, .ct b, .layers, .layers li, .tt-grid, .tt, .tt-vis, .tt > code,
+.snap, .slots i, .policy button, .xr, .xr-top, .xr-list .v, .xr figcaption, .code, .code-top, .copy,
+.dk-facts, .app-facts, .dk-facts li, .app-facts li, .ph-term, .ph-tabs, .tbl-wrap, .tbl th, .tbl td,
+.inst-dl, .inst-dl .arrow, .qs-tabs, .qs-tabs button, .foot { border: 0 !important; }
+.eb-sep { display: none; }
+.tbl .me { box-shadow: none; }
+.phone { box-shadow: 0 40px 90px -30px rgba(0, 0, 0, .9); }
+
+/* tone instead of lines */
+kbd, .family, .idx span, .copy, .inst-dl .arrow { background: rgba(255, 255, 255, .07); }
+.btn.ghost { background: rgba(255, 255, 255, .07); }
+.btn.ghost:hover { background: rgba(255, 255, 255, .13); }
+.family:hover { background: rgba(255, 255, 255, .13); }
+.console { background: rgba(14, 15, 20, .72); }
+.cmds { background: rgba(255, 255, 255, .04); }
+.cmds button:hover { background: rgba(255, 255, 255, .08); }
+.seg, .qs-tabs { gap: 4px; }
+.seg button, .policy button, .qs-tabs button { background: rgba(255, 255, 255, .05); }
+.policy button:hover, .seg button:hover { background: rgba(255, 255, 255, .1); }
+.policy button[aria-checked="true"] { background: var(--ink); }
+.qs-tabs { background: transparent; }
+.ct b { background: rgba(14, 15, 20, .95); }
+.ct.untrusted b { background: rgba(248, 113, 113, .14); }
+.iso, .snap { background: radial-gradient(70% 60% at 50% 45%, rgba(125, 151, 255, .07), transparent 70%), rgba(255, 255, 255, .025); }
+.layers, .dk-facts, .app-facts { display: grid; gap: 4px; }
+.layers li, .dk-facts li, .app-facts li { background: rgba(255, 255, 255, .025); padding-left: 16px; padding-right: 16px; }
+.tt-grid { gap: 12px; }
+.tt { background: rgba(255, 255, 255, .03); }
+.tt-vis { background: rgba(255, 255, 255, .02); }
+.slots i { background: rgba(255, 255, 255, .06); }
+.xr, .code { background: rgba(14, 15, 20, .9); }
+.xr-top, .code-top { background: rgba(255, 255, 255, .03); }
+.xr-list .v.ok { background: rgba(52, 211, 153, .12); }
+.xr-list .v.no { background: rgba(248, 113, 113, .13); }
+.xr-list .v.na { background: rgba(255, 255, 255, .05); }
+.tbl tbody tr:nth-child(odd) > * { background: rgba(255, 255, 255, .025); }
+.tbl tbody tr:nth-child(odd) > .me, .tbl .me { background: rgba(125, 151, 255, .09); }
+.inst-dl { background: rgba(14, 15, 20, .9); }
+.inst-dl:hover { background: rgba(24, 26, 34, .95); }
+.spec-grid > div { padding-left: 0 !important; }
+.ph-term { background: #0b0b0e; }
+.ph-tabs { background: rgba(18, 18, 22, .95); }
