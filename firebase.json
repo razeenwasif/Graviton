@@ -1,0 +1,13 @@
+{
+  "hosting": {
+    "site": "graviton-orbit",
+    "public": "site",
+    "cleanUrls": true,
+    "ignore": ["firebase.json", "**/.*"],
+    "headers": [
+      { "source": "/", "headers": [{ "key": "Cache-Control", "value": "no-cache" }] },
+      { "source": "**/*.html", "headers": [{ "key": "Cache-Control", "value": "no-cache" }] },
+      { "source": "**/*.@(css|js)", "headers": [{ "key": "Cache-Control", "value": "public, max-age=300" }] }
+    ]
+  }
+}

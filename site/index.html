@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Graviton — every container in its own orbit</title>
+<meta name="description" content="Hardware-isolated Linux containers for Apple silicon: one micro-VM per container, Docker compatible, with native macOS and iOS apps.">
+<meta name="theme-color" content="#000000">
+<meta property="og:title" content="Graviton — every container in its own orbit">
+<meta property="og:description" content="One micro-VM per container on Apple silicon. Docker API and Compose compatible. Fork, freeze and live-migrate running containers.">
+<meta property="og:image" content="https://graviton-orbit.web.app/icon-1024.png">
+<meta property="og:url" content="https://graviton-orbit.web.app/">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-1024.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,300..800&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="cols" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+
+<header class="nav" id="nav">
+  <div class="wrap nav-in">
+    <a class="brand" href="#top" aria-label="Graviton, back to top">
+      <svg viewBox="0 0 100 100" aria-hidden="true"><defs><mask id="bm"><rect width="100" height="100" fill="#fff"/><circle cx="50" cy="53" r="28" fill="none" stroke="#000" stroke-width="4.5"/><circle cx="50" cy="60" r="16" fill="none" stroke="#000" stroke-width="4.2"/><circle cx="50" cy="65" r="5.5" fill="#000"/></mask></defs><circle cx="50" cy="50" r="44" fill="#f2f3f6" mask="url(#bm)"/></svg>
+      <span>Graviton</span>
+    </a>
+    <nav class="nav-links" aria-label="Sections">
+      <a href="#isolation">Isolation</a>
+      <a href="#anatomy">Anatomy</a>
+      <a href="#time">Time travel</a>
+      <a href="#xray">X-Ray</a>
+      <a href="#docker">Docker</a>
+      <a href="#compare">Compare</a>
+    </nav>
+    <div class="nav-cta">
+      <a class="btn ghost sm" href="https://github.com/razeenwasif/Graviton" rel="noopener">GitHub ↗</a>
+      <a class="btn sm" href="#install">Download</a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+<!-- ============ HERO: spacetime ============ -->
+<section class="hero" id="top" aria-labelledby="hero-title">
+  <canvas id="st-gl" aria-hidden="true"></canvas>
+  <canvas id="st-hud" aria-hidden="true"></canvas>
+  <div class="hero-scrim" aria-hidden="true"></div>
+  <div class="wrap hero-in">
+    <div class="hero-copy">
+      <p class="eyebrow" data-avoid>
+        <a class="family" href="https://particles-razeenwasif.web.app/#graviton" rel="noopener"><span aria-hidden="true">◉</span> Particles family ↗</a>
+        <span class="eb-sep" aria-hidden="true"></span>
+        <span>Linux containers · Apple silicon</span>
+      </p>
+      <h1 id="hero-title" class="hero-title" data-avoid>
+        <span class="hl"><span>Every container</span></span>
+        <span class="hl"><span>in its own <em>orbit.</em></span></span>
+      </h1>
+      <p class="hero-lede" data-avoid>Graviton gives each container its own hardware-isolated micro-VM — a Linux 6.12 kernel, a Rust PID 1 and a copy-on-write disk — instead of crowding them all onto one shared VM. Docker and Compose keep working.</p>
+      <div class="hero-actions" data-avoid>
+        <a class="btn lg" href="https://github.com/razeenwasif/Graviton/releases/latest" rel="noopener"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8m0 0L4.5 6.5M8 10l3.5-3.5M3 13h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Download for Mac</a>
+        <a class="btn ghost lg" href="#install"><code>brew install --cask</code></a>
+      </div>
+      <p class="hero-req" data-avoid>v0.3.0 · Apple silicon · macOS 15+ · iOS 18+ companion · free and open source</p>
+      <div class="console" data-avoid>
+    <div class="cmds" role="group" aria-label="Try a command on the fabric">
+      <button type="button" data-act="run"><span>grav</span> run</button>
+      <button type="button" data-act="fork"><span>grav</span> fork</button>
+      <button type="button" data-act="freeze"><span>grav</span> freeze</button>
+      <button type="button" data-act="migrate"><span>grav</span> migrate</button>
+      <button type="button" data-act="rm"><span>grav</span> rm</button>
+    </div>
+    <ol class="term" id="term" aria-live="polite"></ol>
+  </div>
+    </div>
+  </div>
+  <p class="hero-hint" aria-hidden="true">Click the fabric to start a container</p>
+</section>
+
+<!-- ============ SPEC SHEET ============ -->
+<section class="specs" aria-label="Measured footprint">
+  <div class="wrap">
+    <dl class="spec-grid">
+      <div><dt>Custom arm64 kernel</dt><dd><b>6.8</b><small>MiB</small></dd><p>Linux 6.12, zero loadable modules</p></div>
+      <div><dt>Guest initramfs</dt><dd><b>~603</b><small>KiB</small></dd><p>static Rust PID 1, no BusyBox</p></div>
+      <div><dt>Writable disk template</dt><dd><b>112</b><small>KiB</small></dd><p>sparse 64 GiB ext4, APFS-cloned</p></div>
+      <div><dt>Cold boot to vsock</dt><dd><b>~270–293</b><small>ms</small></dd><p>~321 ms boot-to-poweroff</p></div>
+      <div><dt>Warm .vzsave restore</dt><dd><b>~630</b><small>ms</small></dd><p>live RAM restore + /workspace swap</p></div>
+      <div><dt>Minimum idle VM RAM</dt><dd><b>64</b><small>MiB</small></dd><p>virtio-balloon gives the rest back</p></div>
+    </dl>
+    <p class="note">Measured on Apple silicon macOS, release build, guest profile.</p>
+  </div>
+</section>
+
+<!-- ============ 01 ISOLATION ============ -->
+<section class="sec" id="isolation" aria-labelledby="iso-h">
+  <div class="wrap split">
+    <header class="sec-head">
+      <p class="idx"><span>01</span>Isolation</p>
+      <h2 id="iso-h">No shared kernel.<br>No neighbours.</h2>
+      <p class="lede">Docker Desktop and OrbStack run every container inside one Linux VM. Graviton boots a dedicated <code>Virtualization.framework</code> VM for each one, with its own PID, mount, UTS and IPC namespaces — so untrusted workloads and CI jobs never share a kernel.</p>
+      <div class="seg" role="tablist" aria-label="Compare isolation">
+        <button role="tab" aria-selected="false" data-iso="shared">One shared VM</button>
+        <button role="tab" aria-selected="true" data-iso="own">Graviton</button>
+      </div>
+    </header>
+    <figure class="iso" id="iso" data-mode="own" aria-label="Six containers, each inside its own VM">
+      <div class="iso-shared" aria-hidden="true"><span>one Linux VM · one kernel</span></div>
+      <div class="iso-grid">
+        <div class="ct"><i></i><b>web</b><span>6.12 kernel</span></div>
+        <div class="ct"><i></i><b>api</b><span>6.12 kernel</span></div>
+        <div class="ct"><i></i><b>db</b><span>6.12 kernel</span></div>
+        <div class="ct"><i></i><b>worker</b><span>6.12 kernel</span></div>
+        <div class="ct"><i></i><b>ci-job</b><span>6.12 kernel</span></div>
+        <div class="ct untrusted"><i></i><b>untrusted</b><span>6.12 kernel</span></div>
+      </div>
+      <figcaption id="iso-cap">Six containers, six kernels. A compromise in one stays in its own VM.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ============ 02 ANATOMY ============ -->
+<section class="sec" id="anatomy" aria-labelledby="ana-h">
+  <div class="wrap split rev">
+    <div class="stack-stage" aria-hidden="true">
+      <div class="stack" id="stack">
+        <div class="ly" data-l="0"><span>/dev/vdc</span></div>
+        <div class="ly" data-l="1"><span>/dev/vda</span></div>
+        <div class="ly" data-l="2"><span>/dev/vdb</span></div>
+        <div class="ly" data-l="3"><span>initrd</span></div>
+        <div class="ly" data-l="4"><span>vmlinux</span></div>
+        <div class="ly" data-l="5"><span>VZ</span></div>
+      </div>
+    </div>
+    <div>
+      <header class="sec-head">
+        <p class="idx"><span>02</span>Anatomy of one container</p>
+        <h2 id="ana-h">Six layers.<br>Nothing to unpack.</h2>
+        <p class="lede">Image layers compile once on the host into read-only EROFS disks shared by every container; each container writes to its own APFS-cloned sparse disk on top.</p>
+      </header>
+      <ol class="layers" id="layers">
+        <li data-l="0"><code>/dev/vdc</code><b>Cache disk</b><span>Optional persistent 64 GiB disk for CI caches</span></li>
+        <li data-l="1"><code>/dev/vda</code><b>Writable upper</b><span>Sparse ext4, <code>clonefile</code>d from a 112 KiB template</span></li>
+        <li data-l="2"><code>/dev/vdb</code><b>Image layers</b><span>Read-only EROFS, compiled once, shared</span></li>
+        <li data-l="3"><code>initrd.img</code><b>graviton-agent</b><span>Static Rust PID 1, ~603 KiB</span></li>
+        <li data-l="4"><code>vmlinux</code><b>Linux 6.12</b><span>6.8 MiB, virtio, vsock, erofs, binfmt_misc built in</span></li>
+        <li data-l="5"><code>VZ</code><b>Virtualization.framework</b><span>Apple’s hypervisor, one VM per container</span></li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 03 TIME TRAVEL ============ -->
+<section class="sec" id="time" aria-labelledby="time-h">
+  <div class="wrap">
+    <header class="sec-head wide">
+      <p class="idx"><span>03</span>Time travel</p>
+      <h2 id="time-h">Fork it. Freeze it.<br>Move it to another Mac.</h2>
+      <p class="lede">Because every container is a whole VM, Graviton can do to a running container what you’d do to a VM — while it runs.</p>
+    </header>
+    <div class="tt-grid">
+      <article class="tt">
+        <div class="tt-vis fork" aria-hidden="true"><svg viewBox="0 0 200 110"><circle class="o" cx="62" cy="55" r="30"/><circle class="o o2" cx="138" cy="55" r="30"/><circle class="b" r="7" cx="62" cy="55"/><circle class="b b2" r="7" cx="62" cy="55"/></svg></div>
+        <h3>Fork</h3>
+        <p>Clone a running container’s disk and running state into a second one.</p>
+        <code>grav fork web web-canary</code>
+      </article>
+      <article class="tt">
+        <div class="tt-vis freeze" aria-hidden="true"><svg viewBox="0 0 200 110"><circle class="o" cx="100" cy="55" r="34"/><circle class="o o3" cx="100" cy="55" r="22"/><circle class="b" r="7" cx="100" cy="21"/><g class="flake"><path d="M100 41v28M88 48l24 14M88 62l24-14"/></g></svg></div>
+        <h3>Freeze</h3>
+        <p>Export frozen RAM, the overlay and <code>/workspace</code> as a debug bundle when CI fails.</p>
+        <code>grav freeze web -o web-debug.tar.gz</code>
+      </article>
+      <article class="tt">
+        <div class="tt-vis stack-h" aria-hidden="true"><svg viewBox="0 0 200 110"><g class="br"><path d="M20 80 H180"/><path d="M60 80 C80 80 80 40 100 40 H180"/></g><g class="st"><rect x="120" y="28" width="22" height="22" rx="3"/><rect x="146" y="28" width="22" height="22" rx="3"/></g></svg></div>
+        <h3>Stack</h3>
+        <p>Hibernate a stateful Compose stack per Git branch and thaw it when you switch back.</p>
+        <code>grav stack</code>
+      </article>
+      <article class="tt">
+        <div class="tt-vis mig" aria-hidden="true"><svg viewBox="0 0 200 110"><rect class="mac" x="14" y="60" width="62" height="38" rx="4"/><rect class="mac" x="124" y="60" width="62" height="38" rx="4"/><path class="arc" d="M45 58 C70 6 130 6 155 58"/><circle class="b" r="7" cx="45" cy="58"/></svg></div>
+        <h3>Migrate</h3>
+        <p>Live-migrate a running container to a paired Mac, with TCP tunnels carried across.</p>
+        <code>grav migrate api studio</code>
+      </article>
+    </div>
+    <div class="snap">
+      <div class="snap-k"><b>Snapshot pool</b><span>Up to 8 <code>.vzsave</code> VM slots per CPU, memory and Rosetta shape — and warm CI templates that restore in ~630 ms.</span></div>
+      <div class="slots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 04 X-RAY ============ -->
+<section class="sec" id="xray" aria-labelledby="xray-h">
+  <div class="wrap split">
+    <header class="sec-head">
+      <p class="idx"><span>04</span>X-Ray &amp; egress</p>
+      <h2 id="xray-h">See through the VM.<br>Decide what leaves it.</h2>
+      <p class="lede">Watch a container’s DNS, network, file and process activity from the host, and set its egress policy live — unrestricted, offline, or an allowlist. Latency, jitter, packet loss and bandwidth caps are there for chaos tests.</p>
+      <div class="policy" role="radiogroup" aria-label="Egress policy for the example">
+        <button role="radio" aria-checked="false" data-pol="unrestricted">unrestricted</button>
+        <button role="radio" aria-checked="true" data-pol="allow">allow:api.github.com</button>
+        <button role="radio" aria-checked="false" data-pol="offline">offline</button>
+      </div>
+    </header>
+    <figure class="xr" aria-label="Example X-Ray telemetry stream">
+      <div class="xr-top"><code>grav xray worker</code><span class="live"><i></i>live</span></div>
+      <ol class="xr-list" id="xr"></ol>
+      <figcaption>An illustration of the telemetry kinds, not real output.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ============ 05 DOCKER ============ -->
+<section class="sec" id="docker" aria-labelledby="docker-h">
+  <div class="wrap">
+    <header class="sec-head wide">
+      <p class="idx"><span>05</span>Docker compatible</p>
+      <h2 id="docker-h">Your tools don’t<br>need to know.</h2>
+      <p class="lede"><code>gravitond</code> serves the Docker Engine REST API v1.47 on a Unix socket, so <code>docker</code>, Compose, VS Code Dev Containers, Testcontainers and the Docker SDKs talk to it unchanged.</p>
+    </header>
+    <div class="dk-grid">
+      <div class="code">
+        <div class="code-top"><span>zsh</span><button class="copy" type="button" data-copy="dk">Copy</button></div>
+<pre id="dk"><code><span class="c"># point unmodified tools at Graviton</span>
+<span class="p">$</span> eval "$(grav docker-env)"
+<span class="p">$</span> docker run --rm alpine:3.22 uname -a
+<span class="p">$</span> docker compose up -d
+
+<span class="c"># or use grav directly</span>
+<span class="p">$</span> grav compose up -d --build
+<span class="p">$</span> grav build --platform linux/arm64,linux/amd64 -t myapp .
+<span class="p">$</span> grav run -it --rm --platform linux/amd64 alpine sh</code></pre>
+      </div>
+      <ul class="dk-facts">
+        <li><b>Builds in their own VM</b><span>A 4 vCPU, 4 GiB builder VM starts in ~340 ms, with content-addressed step caching, multi-stage builds, heredocs and <code>--mount=type=cache|secret</code>.</span></li>
+        <li><b>Compose, natively</b><span>Override files, profiles, <code>.env</code>, healthchecks and <code>depends_on</code> conditions. The apps group services into Stacks.</span></li>
+        <li><b>x86 when you need it</b><span><code>--platform linux/amd64</code> runs through Rosetta for Linux, registered with <code>binfmt_misc</code>.</span></li>
+        <li><b>Registries &amp; Keychain</b><span>Docker Hub, GHCR or any OCI registry; credentials stay in your login Keychain.</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 06 APPS ============ -->
+<section class="sec" id="apps" aria-labelledby="apps-h">
+  <div class="wrap split">
+    <div class="phone-stage">
+      <div class="phone" aria-hidden="true">
+        <div class="ph-island"></div>
+        <div class="ph-screen">
+          <div class="ph-status"><span>9:41</span><span>studio ●</span></div>
+          <p class="ph-title">Containers</p>
+          <div class="ph-host"><span class="dot"></span>studio · pinned TLS</div>
+          <div class="ph-list" id="phlist">
+            <div class="pc"><span class="st on"></span><b>web</b><small>python:3.13-slim</small><svg class="spark" viewBox="0 0 60 18"><polyline points=""/></svg><em>64 MiB</em></div>
+            <div class="pc"><span class="st on"></span><b>api</b><small>node:22-alpine</small><svg class="spark" viewBox="0 0 60 18"><polyline points=""/></svg><em>96 MiB</em></div>
+            <div class="pc"><span class="st on"></span><b>db</b><small>postgres:17</small><svg class="spark" viewBox="0 0 60 18"><polyline points=""/></svg><em>180 MiB</em></div>
+            <div class="pc"><span class="st fz"></span><b>worker</b><small>frozen</small><svg class="spark" viewBox="0 0 60 18"><polyline points=""/></svg><em>—</em></div>
+          </div>
+          <div class="ph-term"><span class="p">/ #</span> uname -r<br>6.12<span class="cur"></span></div>
+          <div class="ph-tabs"><span class="on">Containers</span><span>Stacks</span><span>Activity</span><span>Hosts</span></div>
+        </div>
+      </div>
+    </div>
+    <div>
+      <header class="sec-head">
+        <p class="idx"><span>06</span>Mac &amp; iPhone</p>
+        <h2 id="apps-h">A native app,<br>on both sides.</h2>
+        <p class="lede">Pitch-black SwiftUI apps for macOS and iOS: a <code>⌘K</code> command palette, a real terminal, live stats, Compose Stacks and X-Ray — for this Mac or any paired one.</p>
+      </header>
+      <ul class="app-facts">
+        <li><b>Remote Macs</b><span>Drive another Apple silicon Mac over certificate-pinned TLS on port 7843, found by Bonjour. Pair with a code, a link or a QR scan.</span></li>
+        <li><b>iPhone</b><span>Containers, logs, shell, stats, files and an activity feed, with push alerts and Home and Lock Screen widgets.</span></li>
+        <li><b>Ask Baryon <kbd>⌥⌘I</kbd></b><span>An optional local assistant panel with Touch ID–gated actions.</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 07 COMPARE ============ -->
+<section class="sec" id="compare" aria-labelledby="compare-h">
+  <div class="wrap">
+    <header class="sec-head wide">
+      <p class="idx"><span>07</span>Compare</p>
+      <h2 id="compare-h">How Graviton compares.</h2>
+    </header>
+    <div class="tbl-wrap" tabindex="0" role="region" aria-label="Comparison table, scrolls sideways">
+      <table class="tbl">
+        <thead><tr><th scope="col"></th><th scope="col" class="me">Graviton</th><th scope="col">Docker Desktop</th><th scope="col">OrbStack</th><th scope="col">Apple <code>container</code></th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Isolation boundary</th><td class="me">A micro-VM per container</td><td>One shared Linux VM</td><td>One shared Linux VM</td><td>A micro-VM per container</td></tr>
+          <tr><th scope="row">Per-container root</th><td class="me">Shared EROFS + APFS copy-on-write ext4</td><td>Shared VM overlayfs</td><td>Shared VM disk</td><td>Per-VM block image</td></tr>
+          <tr><th scope="row">RAM snapshot pool &amp; CI templates</th><td class="me">Built in</td><td>No</td><td>No</td><td>No</td></tr>
+          <tr><th scope="row">Fork, freeze, branch stacks</th><td class="me">Built in</td><td>No</td><td>No</td><td>No</td></tr>
+          <tr><th scope="row">Cross-Mac live migration</th><td class="me">Built in</td><td>No</td><td>No</td><td>No</td></tr>
+          <tr><th scope="row">X-Ray &amp; egress firewall</th><td class="me">Built in</td><td>Limited / Enterprise</td><td>Basic</td><td>No</td></tr>
+          <tr><th scope="row">Docker API &amp; Compose</th><td class="me"><code>docker.sock</code> v1.47 + <code>grav compose</code></td><td>Native</td><td>Native</td><td>No</td></tr>
+          <tr><th scope="row">Native apps</th><td class="me">macOS + iOS + widgets</td><td>Electron desktop app</td><td>macOS Swift app</td><td>CLI only</td></tr>
+          <tr><th scope="row">Cost</th><td class="me">Free, open source</td><td>Free personal / paid team</td><td>Free personal / paid pro</td><td>Open source</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 08 INSTALL ============ -->
+<section class="sec install" id="install" aria-labelledby="install-h">
+  <div class="install-orbits" aria-hidden="true"><i></i><i></i><i></i><b></b></div>
+  <div class="wrap">
+    <header class="sec-head center">
+      <p class="idx"><span>08</span>Install</p>
+      <h2 id="install-h">Put it in orbit.</h2>
+      <p class="lede">Signed and notarized for Apple silicon Macs on macOS 15 or later.</p>
+    </header>
+    <div class="inst">
+      <a class="inst-dl" href="https://github.com/razeenwasif/Graviton/releases/latest" rel="noopener">
+        <img src="icon-1024.png" alt="" width="72" height="72">
+        <span><b>Graviton for Mac</b><small>DMG · v0.3.0 · GitHub Releases</small></span>
+        <span class="arrow" aria-hidden="true">↓</span>
+      </a>
+      <div class="code">
+        <div class="seg qs-tabs" role="tablist" aria-label="Install and quick start">
+          <button role="tab" aria-selected="true" aria-controls="q-brew" id="t-brew">Homebrew</button>
+          <button role="tab" aria-selected="false" aria-controls="q-run" id="t-run">First run</button>
+          <button role="tab" aria-selected="false" aria-controls="q-remote" id="t-remote">Remote Mac</button>
+        </div>
+<pre role="tabpanel" id="q-brew" aria-labelledby="t-brew"><code><span class="p">$</span> brew tap razeenwasif/graviton https://github.com/razeenwasif/Graviton
+<span class="p">$</span> brew install --cask razeenwasif/graviton/graviton
+<span class="p">$</span> grav service install          <span class="c"># start the engine at login</span></code></pre>
+<pre role="tabpanel" id="q-run" aria-labelledby="t-run" hidden><code><span class="p">$</span> grav run -it --rm alpine sh
+<span class="p">$</span> grav run -d --name web --memory 64 -p 8080:8000 python:3.13-slim \
+    python3 -m http.server 8000
+<span class="p">$</span> grav stats web</code></pre>
+<pre role="tabpanel" id="q-remote" aria-labelledby="t-remote" hidden><code><span class="c"># on the server Mac</span>
+<span class="p">$</span> grav service install --remote && grav pair
+<span class="c"># on this Mac</span>
+<span class="p">$</span> grav hosts add build-mac.local ABCD-EFGH --name studio
+<span class="p">$</span> grav --host studio ps -a</code></pre>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-in">
+    <div class="foot-brand"><img src="icon.svg" alt="" width="26" height="26"><b>Graviton</b><span>Every container in its own orbit.</span></div>
+    <nav class="foot-links" aria-label="Footer">
+      <a href="https://github.com/razeenwasif/Graviton" rel="noopener">GitHub ↗</a>
+      <a href="https://github.com/razeenwasif/Graviton/releases/latest" rel="noopener">Releases ↗</a>
+      <a href="https://particles-razeenwasif.web.app/#graviton" rel="noopener">Particles family ↗</a>
+    </nav>
+    <p class="foot-legal">The bundled guest kernel is Linux 6.12, licensed under GPL-2.0.</p>
+  </div>
+</footer>
+
+<script type="module" src="main.js"></script>
+</body>
+</html>

@@ -13,3 +13,6 @@ apps/Config/Signing.local.xcconfig
 # Antigravity local migration & rules
 .antigravity/
 .gemini/
+
+# Firebase deploy cache
+.firebase/
