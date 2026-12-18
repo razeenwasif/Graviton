@@ -88,9 +88,9 @@ impl CliTerminalMacRunner {
             PathBuf::from("/usr/local/bin/terminal-mac"),
         ];
         if let Some(home) = std::env::var_os("HOME") {
-            candidates.push(
-                PathBuf::from(home).join("Development/terminal-mac/.build/release/terminal-mac"),
-            );
+            let home_path = PathBuf::from(home);
+            candidates.push(home_path.join(".local/bin/terminal-mac"));
+            candidates.push(home_path.join("Development/terminal-mac/.build/release/terminal-mac"));
         }
 
         for candidate in candidates {
@@ -128,11 +128,64 @@ impl CliTerminalMacRunner {
 }
 
 #[derive(Deserialize)]
+struct RawTerminalMacVmInfo {
+    name: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    running: Option<bool>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default, alias = "baseImage")]
+    base_image: Option<String>,
+    #[serde(default, alias = "cpu")]
+    cpus: Option<u32>,
+    #[serde(default, alias = "memoryGiB")]
+    memory_gib: Option<u32>,
+}
+
+impl From<RawTerminalMacVmInfo> for TerminalMacVmInfo {
+    fn from(raw: RawTerminalMacVmInfo) -> Self {
+        let status = raw.status.unwrap_or_else(|| {
+            if raw.running.unwrap_or(false) {
+                "running".to_string()
+            } else {
+                "stopped".to_string()
+            }
+        });
+        Self {
+            name: raw.name,
+            status,
+            pid: raw.pid,
+            base_image: raw.base_image,
+            cpus: raw.cpus,
+            memory_gib: raw.memory_gib,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct LsEnvelope {
     #[serde(default)]
-    vms: Vec<TerminalMacVmInfo>,
+    vms: Vec<RawTerminalMacVmInfo>,
     #[serde(default)]
-    items: Vec<TerminalMacVmInfo>,
+    items: Vec<RawTerminalMacVmInfo>,
+}
+
+fn parse_ls_json(trimmed: &str) -> Result<Vec<TerminalMacVmInfo>> {
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(list) = serde_json::from_str::<Vec<RawTerminalMacVmInfo>>(trimmed) {
+        return Ok(list.into_iter().map(Into::into).collect());
+    }
+    if let Ok(env) = serde_json::from_str::<LsEnvelope>(trimmed) {
+        if !env.vms.is_empty() {
+            return Ok(env.vms.into_iter().map(Into::into).collect());
+        }
+        return Ok(env.items.into_iter().map(Into::into).collect());
+    }
+    Err(anyhow!("failed to parse `terminal-mac ls --json` output: {trimmed}"))
 }
 
 #[derive(Deserialize)]
@@ -151,23 +204,15 @@ struct ImageEnvelope {
 impl TerminalMacRunner for CliTerminalMacRunner {
     fn list_vms(&self) -> Result<Vec<TerminalMacVmInfo>> {
         let raw = self.run_json(&["ls", "--json"])?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        if let Ok(list) = serde_json::from_str::<Vec<TerminalMacVmInfo>>(trimmed) {
-            return Ok(list);
-        }
-        if let Ok(env) = serde_json::from_str::<LsEnvelope>(trimmed) {
-            if !env.vms.is_empty() {
-                return Ok(env.vms);
-            }
-            return Ok(env.items);
-        }
-        Err(anyhow!("failed to parse `terminal-mac ls --json` output: {trimmed}"))
+        parse_ls_json(raw.trim())
     }
 
     fn base_image_ready(&self, base_image: &str) -> Result<bool> {
+        if let Ok(vms) = self.list_vms() {
+            if vms.iter().any(|vm| vm.name == base_image) {
+                return Ok(true);
+            }
+        }
         let Ok(raw) = self.run_json(&["image", "ls", "--json"]) else {
             return Ok(false);
         };
@@ -1185,5 +1230,40 @@ mod tests {
         // Idempotent re-lease still works after restart
         let again = reopened.lease(lease_spec("t-persist")).unwrap();
         assert_eq!(again.lease_id.as_deref(), Some(lease_id.as_str()));
+    }
+
+    #[test]
+    fn parses_real_terminal_mac_ls_json_output() {
+        let raw = r#"[
+  {
+    "cpu" : 4,
+    "diskGiB" : 64,
+    "height" : 800,
+    "installed" : true,
+    "macAddress" : "32:12:f6:b9:8b:57",
+    "memoryGiB" : 4,
+    "name" : "default",
+    "network" : true,
+    "running" : false,
+    "scale" : 2,
+    "width" : 1280
+  },
+  {
+    "cpu" : 4,
+    "memoryGiB" : 4,
+    "name" : "terminal-mac-01",
+    "running" : true,
+    "pid" : 12345
+  }
+]"#;
+        let parsed = parse_ls_json(raw).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "default");
+        assert_eq!(parsed[0].status, "stopped");
+        assert_eq!(parsed[0].cpus, Some(4));
+        assert_eq!(parsed[0].memory_gib, Some(4));
+        assert_eq!(parsed[1].name, "terminal-mac-01");
+        assert_eq!(parsed[1].status, "running");
+        assert_eq!(parsed[1].pid, Some(12345));
     }
 }
