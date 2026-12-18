@@ -47,7 +47,7 @@ pub trait TerminalMacRunner: Send + Sync {
         memory_gib: Option<u32>,
     ) -> Result<TerminalMacVmInfo>;
     fn start_vm(&self, vm_name: &str) -> Result<TerminalMacVmInfo>;
-    fn stop_vm(&self, vm_name: &str) -> Result<()>;
+    fn stop_vm(&self, vm_name: &str, disposable: bool) -> Result<()>;
     fn reset_vm(&self, vm_name: &str, base_image: &str) -> Result<()>;
     fn remove_vm(&self, vm_name: &str) -> Result<()>;
 }
@@ -124,6 +124,74 @@ impl CliTerminalMacRunner {
         }
 
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+}
+
+// "shutdown-requested" is not a completed shutdown. Only a release that
+// already owns and will discard the disk may escalate a stalled request.
+fn stop_and_confirm(
+    name: &str,
+    disposable: bool,
+    grace: std::time::Duration,
+    mut run: impl FnMut(&[&str]) -> Result<String>,
+) -> Result<()> {
+    use std::time::{Duration, Instant};
+    #[derive(Deserialize)]
+    struct Status {
+        name: String,
+        state: String,
+        pid: Option<String>,
+    }
+    let status = |raw: String| -> Result<Status> {
+        let s: Status = serde_json::from_str(&raw)?;
+        anyhow::ensure!(s.name == name, "unexpected VM status for {name}");
+        Ok(s)
+    };
+    let initial = status(run(&["status", name, "--json"])?)?;
+    match initial.state.as_str() {
+        "stopped" => return Ok(()),
+        "stopping" => {} // Retry after a previous release timed out.
+        "running" => {
+            run(&["stop", name, "--json"])?;
+        }
+        other => return Err(anyhow!("cannot stop {name} in state {other}")),
+    }
+    let mut deadline = Instant::now() + grace;
+    let mut forced = false;
+    loop {
+        // ls checks the runtime lock, not just the host mailbox reply.
+        let list = parse_ls_json(&run(&["ls", "--json"])?)?;
+        let vm = list
+            .iter()
+            .find(|v| v.name == name)
+            .context("VM disappeared during stop")?;
+        if vm.status == "stopped" {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::ensure!(
+                disposable && !forced,
+                "shutdown timed out for {name}; not released"
+            );
+            let current = status(run(&["status", name, "--json"])?)?;
+            if current.state == "stopped" {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                current.state == "stopping"
+                    && initial
+                        .pid
+                        .as_deref()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some_and(|pid| pid > 0)
+                    && initial.pid == current.pid,
+                "refusing to force stop {name}: runtime changed or not stopping"
+            );
+            run(&["stop", name, "--force", "--json"])?;
+            forced = true;
+            deadline = Instant::now() + Duration::from_secs(5);
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -289,9 +357,10 @@ impl TerminalMacRunner for CliTerminalMacRunner {
         })
     }
 
-    fn stop_vm(&self, vm_name: &str) -> Result<()> {
-        let _ = self.run_json(&["stop", vm_name, "--json"])?;
-        Ok(())
+    fn stop_vm(&self, vm_name: &str, disposable: bool) -> Result<()> {
+        stop_and_confirm(vm_name, disposable, std::time::Duration::from_secs(15), |args| {
+            self.run_json(args)
+        })
     }
 
     fn reset_vm(&self, vm_name: &str, base_image: &str) -> Result<()> {
@@ -567,13 +636,13 @@ impl MacVmPool {
             .get(vm_name)
             .ok_or_else(|| anyhow!("unknown macOS VM slot '{vm_name}'"))?;
 
-        authorize_lease(slot, lease_id)?;
+        anyhow::ensure!(
+            slot.lease_id.as_deref() == lease_id,
+            "[lease_conflict] stale release token for '{vm_name}'"
+        );
         let previous_lease = slot.lease_id.clone();
         let base_image = slot.base_image.clone();
-        let was_active = matches!(
-            slot.status,
-            MacVmStatus::Running | MacVmStatus::Starting | MacVmStatus::Provisioning
-        );
+        let was_active = is_active_status(slot.status);
 
         if destroy {
             self.runner.remove_vm(vm_name)?;
@@ -584,7 +653,7 @@ impl MacVmPool {
 
         if reset {
             if was_active {
-                self.runner.stop_vm(vm_name)?;
+                self.runner.stop_vm(vm_name, lease_id.is_some())?;
             }
             self.runner.reset_vm(vm_name, &base_image)?;
             let slot = inner.slots.get_mut(vm_name).unwrap();
@@ -620,10 +689,7 @@ impl MacVmPool {
             .ok_or_else(|| anyhow!("unknown macOS VM slot '{vm_name}'"))?;
         authorize_lease(slot, lease_id)?;
         let base_image = slot.base_image.clone();
-        let was_active = matches!(
-            slot.status,
-            MacVmStatus::Running | MacVmStatus::Starting | MacVmStatus::Provisioning
-        );
+        let was_active = is_active_status(slot.status);
 
         match action {
             MacVmControlAction::Start => {
@@ -643,7 +709,7 @@ impl MacVmPool {
                 }
             }
             MacVmControlAction::Stop => {
-                self.runner.stop_vm(vm_name)?;
+                self.runner.stop_vm(vm_name, false)?;
                 let slot = inner.slots.get_mut(vm_name).unwrap();
                 slot.status = MacVmStatus::Available;
                 slot.pid = None;
@@ -651,7 +717,7 @@ impl MacVmPool {
             }
             MacVmControlAction::Reset => {
                 if was_active {
-                    self.runner.stop_vm(vm_name)?;
+                    self.runner.stop_vm(vm_name, false)?;
                 }
                 self.runner.reset_vm(vm_name, &base_image)?;
                 let slot = inner.slots.get_mut(vm_name).unwrap();
@@ -783,7 +849,7 @@ fn authorize_lease(slot: &MacVmSlot, provided: Option<&str>) -> Result<()> {
 fn is_active_status(status: MacVmStatus) -> bool {
     matches!(
         status,
-        MacVmStatus::Running | MacVmStatus::Starting | MacVmStatus::Provisioning
+        MacVmStatus::Running | MacVmStatus::Starting | MacVmStatus::Provisioning | MacVmStatus::Stopping
     )
 }
 
@@ -1031,7 +1097,7 @@ mod tests {
             Ok(vm.clone())
         }
 
-        fn stop_vm(&self, vm_name: &str) -> Result<()> {
+        fn stop_vm(&self, vm_name: &str, _disposable: bool) -> Result<()> {
             let mut vms = self.vms.lock().unwrap();
             if let Some(vm) = vms.get_mut(vm_name) {
                 vm.status = "available".to_string();
@@ -1150,6 +1216,7 @@ mod tests {
 
         let slot = pool.lease(lease_spec("thread-1")).unwrap();
         let wrong = "lease-wrong-9999";
+        assert!(pool.release(&slot.vm_name, None, false, true).is_err());
 
         let err_stop = pool
             .action(&slot.vm_name, Some(wrong), MacVmControlAction::Stop)
@@ -1171,6 +1238,66 @@ mod tests {
     }
 
     #[test]
+    fn stop_waits_for_unlock_and_only_escalates_same_disposable_runtime() {
+        use std::time::Duration;
+        for (initial, disposable, pid, expected_force, success) in [
+            ("running", true, "72", true, true),
+            ("stopping", true, "72", true, true),
+            ("stopping", false, "72", false, false),
+            ("running", true, "99", false, false),
+        ] {
+            let mut checks = 0;
+            let mut graceful = 0;
+            let mut force = 0;
+            let result = stop_and_confirm("vm", disposable, Duration::ZERO, |args| match args {
+                ["status", "vm", "--json"] => {
+                    let (state, pid) = if checks == 0 {
+                        (initial, "72")
+                    } else {
+                        ("stopping", pid)
+                    };
+                    Ok(serde_json::json!({"name":"vm","state":state,"pid":pid}).to_string())
+                }
+                ["stop", "vm", "--json"] => {
+                    graceful += 1;
+                    Ok(r#"{"state":"shutdown-requested"}"#.into())
+                }
+                ["ls", "--json"] => {
+                    checks += 1;
+                    Ok(serde_json::json!([{"name":"vm","running":force == 0}]).to_string())
+                }
+                ["stop", "vm", "--force", "--json"] => {
+                    force += 1;
+                    Ok(r#"{"state":"stopped"}"#.into())
+                }
+                _ => panic!("unexpected command {args:?}"),
+            });
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(force, i32::from(expected_force));
+            assert_eq!(graceful, i32::from(initial == "running"));
+            assert_eq!(checks, 1 + force);
+        }
+    }
+
+    #[test]
+    fn graceful_shutdown_needs_no_force() {
+        let mut calls = 0;
+        stop_and_confirm("vm", true, std::time::Duration::ZERO, |args| {
+            calls += 1;
+            Ok(match args {
+                ["status", "vm", "--json"] => r#"{"name":"vm","state":"running","pid":"72"}"#,
+                ["stop", "vm", "--json"] => r#"{"state":"shutdown-requested"}"#,
+                ["ls", "--json"] => r#"[{"name":"vm","running":false}]"#,
+                _ => panic!("unexpected command {args:?}"),
+            }
+            .into())
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert!(is_active_status(MacVmStatus::Stopping));
+    }
+
+    #[test]
     fn release_and_reset_allows_immediate_reassignment() {
         let state_path = temp_state_path();
         let runner = Arc::new(MockRunner::new());
@@ -1189,6 +1316,7 @@ mod tests {
             .unwrap();
         assert_eq!(released_name, "terminal-mac-01");
         assert_eq!(prev_lease, s1.lease_id);
+        assert!(pool.release(&s1.vm_name, s1.lease_id.as_deref(), false, true).is_err());
         assert_eq!(
             runner.reset_calls.lock().unwrap().as_slice(),
             &["terminal-mac-01"]
