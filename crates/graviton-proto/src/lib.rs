@@ -1687,6 +1687,78 @@ pub struct ActiveTunnel {
 // Control API
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacVmStatus {
+    Provisioning,
+    Starting,
+    Running,
+    Stopping,
+    Resetting,
+    Available,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacVmControlAction {
+    Start,
+    Stop,
+    Reset,
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacVmSlot {
+    pub schema_version: u32,
+    pub vm_name: String,
+    pub host: String,
+    pub base_image: String,
+    pub status: MacVmStatus,
+    pub lease_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub owner: Option<String>,
+    pub pid: Option<u32>,
+    pub cpus: Option<u32>,
+    pub memory_gib: Option<u32>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub expires_at: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacVmPoolStatus {
+    pub schema_version: u32,
+    pub host: String,
+    pub max_concurrent: usize,
+    pub active_count: usize,
+    pub unmanaged_running: usize,
+    pub available_slots: usize,
+    pub base_image: String,
+    pub base_image_ready: bool,
+    pub slots: Vec<MacVmSlot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacVmLeaseSpec {
+    pub thread_id: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub base_image: Option<String>,
+    #[serde(default)]
+    pub preferred_name: Option<String>,
+    #[serde(default)]
+    pub start: bool,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub cpus: Option<u32>,
+    #[serde(default)]
+    pub memory_gib: Option<u32>,
+}
+
 /// A client request. Serialises as `{"method": "...", "params": {...}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -1970,6 +2042,33 @@ pub enum Request {
     Pair { code: String, device: String },
     /// Remote, first message: authenticate with a token from `Pair`.
     Auth { token: String },
+    /// Inspect the macOS VM pool status (`terminal-mac` slots and capacity).
+    MacVmPoolStatus,
+    /// Acquire (or idempotently renew) a macOS VM slot lease for a thread.
+    MacVmLease(MacVmLeaseSpec),
+    /// Renew an existing macOS VM slot lease.
+    MacVmRenew {
+        lease_id: String,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+    },
+    /// Release a macOS VM slot lease (optionally resetting or destroying it).
+    MacVmRelease {
+        vm_name: String,
+        #[serde(default)]
+        lease_id: Option<String>,
+        #[serde(default)]
+        destroy: bool,
+        #[serde(default = "default_true")]
+        reset: bool,
+    },
+    /// Control a macOS VM slot (`start`, `stop`, `reset`, `remove`).
+    MacVmAction {
+        vm_name: String,
+        #[serde(default)]
+        lease_id: Option<String>,
+        action: MacVmControlAction,
+    },
 }
 
 /// A daemon response. Serialises as `{"type": "...", "data": ...}`.
@@ -2061,6 +2160,9 @@ pub enum Response {
     Revoked { id: String },
     Paired { token: String, device_id: String, host: String },
     Authenticated { host: String },
+    MacVmPoolStatus(MacVmPoolStatus),
+    MacVmSlot(MacVmSlot),
+    MacVmReleased { vm_name: String, lease_id: Option<String> },
     Error { message: String },
 }
 
@@ -3503,5 +3605,104 @@ mod tests {
 
         let ev = EventKind::Migrated;
         assert_eq!(decode_line::<EventKind>(&encode_line(&ev)).unwrap(), ev);
+    }
+
+    #[test]
+    fn mac_vm_protocol_round_trip() {
+        let lease_spec = MacVmLeaseSpec {
+            thread_id: "thread-123".into(),
+            owner: Some("alice".into()),
+            base_image: Some("default".into()),
+            preferred_name: Some("terminal-mac-01".into()),
+            start: true,
+            ttl_secs: Some(3600),
+            cpus: Some(4),
+            memory_gib: Some(8),
+        };
+        let requests = [
+            Request::MacVmPoolStatus,
+            Request::MacVmLease(lease_spec),
+            Request::MacVmRenew { lease_id: "lease-1".into(), ttl_secs: Some(1800) },
+            Request::MacVmRelease {
+                vm_name: "terminal-mac-01".into(),
+                lease_id: Some("lease-1".into()),
+                destroy: false,
+                reset: true,
+            },
+            Request::MacVmAction {
+                vm_name: "terminal-mac-01".into(),
+                lease_id: Some("lease-1".into()),
+                action: MacVmControlAction::Start,
+            },
+            Request::MacVmAction {
+                vm_name: "terminal-mac-01".into(),
+                lease_id: None,
+                action: MacVmControlAction::Stop,
+            },
+            Request::MacVmAction {
+                vm_name: "terminal-mac-01".into(),
+                lease_id: None,
+                action: MacVmControlAction::Reset,
+            },
+            Request::MacVmAction {
+                vm_name: "terminal-mac-01".into(),
+                lease_id: None,
+                action: MacVmControlAction::Remove,
+            },
+        ];
+        for req in requests {
+            let line = encode_line(&req);
+            assert_eq!(decode_line::<Request>(&line).unwrap(), req);
+        }
+
+        let slot = MacVmSlot {
+            schema_version: 1,
+            vm_name: "terminal-mac-01".into(),
+            host: "local".into(),
+            base_image: "default".into(),
+            status: MacVmStatus::Running,
+            lease_id: Some("lease-1".into()),
+            thread_id: Some("thread-123".into()),
+            owner: Some("alice".into()),
+            pid: Some(4242),
+            cpus: Some(4),
+            memory_gib: Some(8),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_010,
+            expires_at: Some("2026-12-18T04:00:00Z".into()),
+            error: None,
+        };
+        let pool = MacVmPoolStatus {
+            schema_version: 1,
+            host: "local".into(),
+            max_concurrent: 2,
+            active_count: 1,
+            unmanaged_running: 0,
+            available_slots: 1,
+            base_image: "default".into(),
+            base_image_ready: true,
+            slots: vec![slot.clone()],
+        };
+        let responses = [
+            Response::MacVmPoolStatus(pool),
+            Response::MacVmSlot(slot),
+            Response::MacVmReleased { vm_name: "terminal-mac-01".into(), lease_id: Some("lease-1".into()) },
+        ];
+        for resp in responses {
+            let line = encode_line(&resp);
+            assert_eq!(decode_line::<Response>(&line).unwrap(), resp);
+        }
+
+        // Verify snake_case wire format
+        let status_req = String::from_utf8(encode_line(&Request::MacVmPoolStatus)).unwrap();
+        assert_eq!(status_req, "{\"method\":\"mac_vm_pool_status\"}\n");
+        let action_req = String::from_utf8(encode_line(&Request::MacVmAction {
+            vm_name: "vm1".into(),
+            lease_id: None,
+            action: MacVmControlAction::Reset,
+        }))
+        .unwrap();
+        assert!(action_req.contains("\"method\":\"mac_vm_action\""));
+        assert!(action_req.contains("\"action\":\"reset\""));
     }
 }

@@ -25,6 +25,10 @@ public protocol EngineService: Sendable {
     /// Cheap reachability check; returns the protocol version.
     func ping() async throws -> UInt32
     func engineInfo() async throws -> EngineInfo
+    func macVmPoolStatus() async throws -> MacVmPoolStatus
+    func leaseMacVm(_ spec: MacVmLeaseSpec) async throws -> MacVmSlot
+    func releaseMacVm(vmName: String, leaseId: String?, destroy: Bool, reset: Bool) async throws
+    func controlMacVm(vmName: String, leaseId: String?, action: MacVmControlAction) async throws -> MacVmSlot
     func containers() async throws -> [Container]
     func images() async throws -> [ImageInfo]
     func volumes() async throws -> [VolumeInfo]
@@ -132,6 +136,27 @@ public final class SocketEngine: EngineService {
     public func engineInfo() async throws -> EngineInfo {
         guard case let .engine(info) = try await call(.engineInfo) else { throw EngineError.unexpectedResponse }
         return info
+    }
+
+    public func macVmPoolStatus() async throws -> MacVmPoolStatus {
+        guard case let .macVmPoolStatus(pool) = try await call(.macVmPoolStatus) else { throw EngineError.unexpectedResponse }
+        return pool
+    }
+
+    public func leaseMacVm(_ spec: MacVmLeaseSpec) async throws -> MacVmSlot {
+        guard case let .macVmSlot(slot) = try await call(.macVmLease(spec), timeout: 120) else { throw EngineError.unexpectedResponse }
+        return slot
+    }
+
+    public func releaseMacVm(vmName: String, leaseId: String?, destroy: Bool, reset: Bool) async throws {
+        let request = EngineRequest.macVmRelease(vmName: vmName, leaseId: leaseId, destroy: destroy, reset: reset)
+        guard case .macVmReleased = try await call(request, timeout: 120) else { throw EngineError.unexpectedResponse }
+    }
+
+    public func controlMacVm(vmName: String, leaseId: String?, action: MacVmControlAction) async throws -> MacVmSlot {
+        let request = EngineRequest.macVmAction(vmName: vmName, leaseId: leaseId, action: action)
+        guard case let .macVmSlot(slot) = try await call(request, timeout: 120) else { throw EngineError.unexpectedResponse }
+        return slot
     }
 
     public func containers() async throws -> [Container] {

@@ -292,6 +292,7 @@ pub struct Engine {
     rt: tokio::runtime::Handle,
     state_path: PathBuf,
     pub tunnels: Arc<crate::migrate::TunnelManager>,
+    pub mac_vms: Arc<crate::mac_vm::MacVmPool>,
     warm_template_leases: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -344,6 +345,7 @@ impl Engine {
             rt: tokio::runtime::Handle::current(),
             state_path: paths::support_dir().join("containers.json"),
             tunnels: Arc::new(crate::migrate::TunnelManager::default()),
+            mac_vms: Arc::new(crate::mac_vm::MacVmPool::open(paths::support_dir().join("mac-vm-pool.json"))?),
             warm_template_leases: Arc::new(Mutex::new(HashSet::new())),
         });
         let autostart = engine.restore()?;
@@ -6353,6 +6355,7 @@ mod tests {
             rt: rt.handle().clone(),
             state_path: state_path.clone(),
             tunnels: Arc::new(crate::migrate::TunnelManager::default()),
+            mac_vms: Arc::new(crate::mac_vm::MacVmPool::open(dir.join("mac-vm-pool.json")).unwrap()),
             warm_template_leases: Arc::new(Mutex::new(HashSet::new())),
         };
 

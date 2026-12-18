@@ -14,6 +14,7 @@ mod docker_api;
 mod egress;
 mod erofs;
 mod events;
+mod mac_vm;
 mod migrate;
 mod persistence;
 mod push;
@@ -1300,6 +1301,20 @@ pub(crate) async fn handle(request: Request, backend: &Backend) -> Response {
                     }),
                 ),
                 Request::ListPortTunnels => Response::PortTunnels(Vec::new()),
+                Request::MacVmPoolStatus => Response::MacVmPoolStatus(graviton_proto::MacVmPoolStatus {
+                    schema_version: 1,
+                    host: "local".into(),
+                    max_concurrent: mac_vm::MAX_CONCURRENT_MAC_VMS_PER_HOST,
+                    active_count: 0,
+                    unmanaged_running: 0,
+                    available_slots: mac_vm::MAX_CONCURRENT_MAC_VMS_PER_HOST,
+                    base_image: mac_vm::DEFAULT_BASE_IMAGE.into(),
+                    base_image_ready: false,
+                    slots: Vec::new(),
+                }),
+                Request::MacVmLease(_) | Request::MacVmRenew { .. } | Request::MacVmRelease { .. } | Request::MacVmAction { .. } => {
+                    Response::Error { message: "[host_unavailable] macOS VM pool is unavailable in --demo mode".into() }
+                }
                 _ => Response::Error { message: "gravitond is serving demo data; restart it without --demo to pull, run, exec and browse files".into() },
             }
         }
@@ -1450,6 +1465,19 @@ pub(crate) async fn handle(request: Request, backend: &Backend) -> Response {
                     Request::ReadFile { id, path } => Response::File(engine.read_file(&id, &path)?),
                     Request::Inspect { id } => Response::Details(Box::new(engine.inspect(&id)?)),
                     Request::Events { since, limit } => Response::Events(engine.events.since(since, limit)),
+                    Request::MacVmPoolStatus => Response::MacVmPoolStatus(engine.mac_vms.status()?),
+                    Request::MacVmLease(spec) => Response::MacVmSlot(engine.mac_vms.lease(spec)?),
+                    Request::MacVmRenew { lease_id, ttl_secs } => {
+                        Response::MacVmSlot(engine.mac_vms.renew(&lease_id, ttl_secs)?)
+                    }
+                    Request::MacVmRelease { vm_name, lease_id, destroy, reset } => {
+                        let (vm_name, lease_id) =
+                            engine.mac_vms.release(&vm_name, lease_id.as_deref(), destroy, reset)?;
+                        Response::MacVmReleased { vm_name, lease_id }
+                    }
+                    Request::MacVmAction { vm_name, lease_id, action } => {
+                        Response::MacVmSlot(engine.mac_vms.action(&vm_name, lease_id.as_deref(), action)?)
+                    }
                     Request::Exec(_)
                     | Request::GetArchive { .. }
                     | Request::PutArchive { .. }

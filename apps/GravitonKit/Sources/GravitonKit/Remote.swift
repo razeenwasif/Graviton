@@ -440,6 +440,27 @@ public actor RemoteEngine: EngineService {
         return info
     }
 
+    public func macVmPoolStatus() async throws -> MacVmPoolStatus {
+        guard case let .macVmPoolStatus(pool) = try await call(.macVmPoolStatus) else { throw EngineError.unexpectedResponse }
+        return pool
+    }
+
+    public func leaseMacVm(_ spec: MacVmLeaseSpec) async throws -> MacVmSlot {
+        guard case let .macVmSlot(slot) = try await call(.macVmLease(spec)) else { throw EngineError.unexpectedResponse }
+        return slot
+    }
+
+    public func releaseMacVm(vmName: String, leaseId: String?, destroy: Bool, reset: Bool) async throws {
+        let request = EngineRequest.macVmRelease(vmName: vmName, leaseId: leaseId, destroy: destroy, reset: reset)
+        guard case .macVmReleased = try await call(request) else { throw EngineError.unexpectedResponse }
+    }
+
+    public func controlMacVm(vmName: String, leaseId: String?, action: MacVmControlAction) async throws -> MacVmSlot {
+        let request = EngineRequest.macVmAction(vmName: vmName, leaseId: leaseId, action: action)
+        guard case let .macVmSlot(slot) = try await call(request) else { throw EngineError.unexpectedResponse }
+        return slot
+    }
+
     public func containers() async throws -> [Container] {
         guard case let .containers(list) = try await call(.listContainers) else { throw EngineError.unexpectedResponse }
         return list

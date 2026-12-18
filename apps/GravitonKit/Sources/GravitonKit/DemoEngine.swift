@@ -18,9 +18,18 @@ public actor DemoEngine: EngineService {
     private var tick = 0
     private var policies: [String: ContainerNetworkPolicy] = [:]
     private var xrayEnabled: Set<String> = []
+    private static let macVmHost = "demo-mac"
+    private static let macVmBaseImage = "terminal-mac"
+    private static let macVmLimit = 2
+    private var macVmSlots: [MacVmSlot]
 
     public init() {
         let now = UInt64(Date.now.timeIntervalSince1970)
+        macVmSlots = [
+            Self.demoMacVm(named: "terminal-mac-01", status: .running, now: now,
+                           leaseId: "demo-blazar", spec: .init(threadId: "blazar", owner: "Blazar thread")),
+            Self.demoMacVm(named: "terminal-mac-02", status: .available, now: now),
+        ]
         let mib: UInt64 = 1024 * 1024
         func tcp(_ h: UInt16, _ c: UInt16) -> PortMapping { PortMapping(hostPort: h, containerPort: c, protocol: .tcp) }
         func make(_ id: String, _ name: String, _ image: String, up: (UInt64, Double, UInt64)?, exit: Int32? = nil,
@@ -122,6 +131,107 @@ public actor DemoEngine: EngineService {
         return EngineInfo(version: "0.3.0", protocol: 2, kernel: "Linux 6.12 (demo)", arch: "arm64", cpus: 4,
                           memoryBytes: 8 << 30, memoryUsedBytes: used, diskBytes: 64 << 30, diskUsedBytes: 6963 << 20,
                           rosetta: true, hostMemoryUsedBytes: min(8 << 30, (2_800 << 20) + used))
+    }
+
+    public func macVmPoolStatus() -> MacVmPoolStatus {
+        let running = macVmSlots.count { $0.status == .running }
+        return MacVmPoolStatus(
+            schemaVersion: 1, host: Self.macVmHost, maxConcurrent: Self.macVmLimit,
+            activeCount: running, unmanagedRunning: 0, availableSlots: Self.macVmLimit - running,
+            baseImage: Self.macVmBaseImage, baseImageReady: true, slots: macVmSlots
+        )
+    }
+
+    public func leaseMacVm(_ spec: MacVmLeaseSpec) throws -> MacVmSlot {
+        guard macVmPoolStatus().availableSlots > 0 else {
+            throw EngineError.daemon("The macOS VM pool is at capacity.")
+        }
+        let existing: Int?
+        let name: String
+        if let preferred = spec.preferredName {
+            name = preferred
+            existing = macVmSlots.firstIndex { $0.vmName == preferred }
+        } else if let idle = macVmSlots.firstIndex(where: { $0.status == .available && $0.leaseId == nil }) {
+            existing = idle
+            name = macVmSlots[idle].vmName
+        } else {
+            existing = nil
+            let used = Set(macVmSlots.map(\.vmName))
+            var number = 1
+            while used.contains(String(format: "terminal-mac-%02d", number)) { number += 1 }
+            name = String(format: "terminal-mac-%02d", number)
+        }
+        let previous = existing.map { macVmSlots[$0] }
+        if let previous, previous.status != .available || previous.leaseId != nil {
+            throw EngineError.daemon("VM \(name) is not available.")
+        }
+
+        let now = UInt64(Date.now.timeIntervalSince1970)
+        let slot = Self.demoMacVm(named: name, status: spec.start ? .running : .available, now: now,
+                                  createdAt: previous?.createdAt, leaseId: UUID().uuidString, spec: spec)
+        if let existing { macVmSlots[existing] = slot } else { macVmSlots.append(slot) }
+        return slot
+    }
+
+    public func releaseMacVm(vmName: String, leaseId: String?, destroy: Bool, reset: Bool) throws {
+        let index = try macVmIndex(vmName: vmName, leaseId: leaseId)
+        if destroy {
+            macVmSlots.remove(at: index)
+        } else {
+            // Demo slots have no disk to reset.
+            let slot = macVmSlots[index]
+            macVmSlots[index] = Self.demoMacVm(named: vmName, status: .available,
+                                               now: UInt64(Date.now.timeIntervalSince1970), createdAt: slot.createdAt,
+                                               spec: .init(threadId: "", baseImage: slot.baseImage, cpus: slot.cpus, memoryGib: slot.memoryGib))
+        }
+    }
+
+    public func controlMacVm(vmName: String, leaseId: String?, action: MacVmControlAction) throws -> MacVmSlot {
+        let index = try macVmIndex(vmName: vmName, leaseId: leaseId)
+        let slot = macVmSlots[index]
+        let status: MacVmStatus
+        switch action {
+        case .start:
+            if slot.status == .running { return slot }
+            guard macVmPoolStatus().availableSlots > 0 else {
+                throw EngineError.daemon("The macOS VM pool is at capacity.")
+            }
+            status = .running
+        case .stop, .reset:
+            status = .available
+        case .remove:
+            return macVmSlots.remove(at: index)
+        }
+        let updated = MacVmSlot(
+            schemaVersion: slot.schemaVersion, vmName: slot.vmName, host: slot.host, baseImage: slot.baseImage,
+            status: status, leaseId: slot.leaseId, threadId: slot.threadId, owner: slot.owner,
+            pid: status == .running ? 4201 : nil, cpus: slot.cpus, memoryGib: slot.memoryGib,
+            createdAt: slot.createdAt, updatedAt: UInt64(Date.now.timeIntervalSince1970),
+            expiresAt: slot.expiresAt, error: nil
+        )
+        macVmSlots[index] = updated
+        return updated
+    }
+
+    private func macVmIndex(vmName: String, leaseId: String?) throws -> Int {
+        guard let index = macVmSlots.firstIndex(where: { $0.vmName == vmName }) else {
+            throw EngineError.daemon("No such macOS VM: \(vmName).")
+        }
+        guard macVmSlots[index].leaseId == leaseId else {
+            throw EngineError.daemon("The VM lease changed. Refresh the pool before retrying.")
+        }
+        return index
+    }
+
+    private static func demoMacVm(named name: String, status: MacVmStatus, now: UInt64,
+                                  createdAt: UInt64? = nil, leaseId: String? = nil, spec: MacVmLeaseSpec? = nil) -> MacVmSlot {
+        let expiresAt = spec?.ttlSecs.map { Date(timeIntervalSince1970: Double(now) + Double($0)).ISO8601Format() }
+        return MacVmSlot(
+            schemaVersion: 1, vmName: name, host: macVmHost, baseImage: spec?.baseImage ?? macVmBaseImage,
+            status: status, leaseId: leaseId, threadId: leaseId == nil ? nil : spec?.threadId, owner: spec?.owner,
+            pid: status == .running ? 4201 : nil, cpus: spec?.cpus ?? 4, memoryGib: spec?.memoryGib ?? 8,
+            createdAt: createdAt ?? now, updatedAt: now, expiresAt: expiresAt, error: nil
+        )
     }
 
     public func containers() -> [Container] {

@@ -25,6 +25,7 @@ public final class EngineStore {
     public private(set) var network: NetworkInfo?
     public private(set) var networks: [UserNetwork] = []
     public private(set) var engine: EngineInfo?
+    public private(set) var macVmPool: MacVmPoolStatus?
     public private(set) var logs: [String: [LogLine]] = [:]
     /// Recent events, newest last.
     public private(set) var events: [EngineEvent] = []
@@ -35,6 +36,7 @@ public final class EngineStore {
     public private(set) var liveError: String?
 
     private var volumesLoaded = false
+    private var engineSelection = UUID()
     private var lastWidgetSignature: String?
     private var lastWidgetWrite = Date.distantPast
 
@@ -67,6 +69,8 @@ public final class EngineStore {
 
     /// Switch to another engine (a paired Mac), or `nil` for demo data. Clears what was shown.
     public func use(_ engine: (any EngineService)?, named name: String?) {
+        engineSelection = UUID()
+        macVmPool = nil
         live = engine
         liveName = name
         fallBackToDemo = false
@@ -112,13 +116,16 @@ public final class EngineStore {
     }
 
     public func refresh() async {
+        let selection = engineSelection
         let previousConnection = connection
         if let live {
             do {
                 _ = try await live.ping()
+                guard engineSelection == selection else { return }
                 connection = .live
                 liveError = nil
             } catch {
+                guard engineSelection == selection else { return }
                 liveError = error.localizedDescription
                 if !fallBackToDemo {
                     connection = .unreachable
@@ -132,6 +139,7 @@ public final class EngineStore {
         }
         if connection != previousConnection {
             volumesLoaded = false
+            macVmPool = nil
         }
         do {
             let service = self.service
@@ -163,10 +171,51 @@ public final class EngineStore {
             recordHistory()
             await refreshEvents(from: service)
             publishWidgetSnapshot()
+            guard engineSelection == selection else { return }
+            await refreshMacVmPool()
         } catch {
             lastError = error.localizedDescription
             publishWidgetSnapshot()
         }
+    }
+
+    /// Pool status is optional: older daemons can still refresh the rest of the app.
+    public func refreshMacVmPool() async {
+        guard connection == .live || connection == .demo else { return }
+        let selection = engineSelection
+        let source = connection
+        let pool = try? await service.macVmPoolStatus()
+        guard selection == engineSelection, source == connection, !Task.isCancelled else { return }
+        macVmPool = pool
+    }
+
+    @discardableResult
+    public func leaseMacVm(_ spec: MacVmLeaseSpec) async throws -> MacVmSlot {
+        let engine = try macVmService()
+        let slot = try await engine.leaseMacVm(spec)
+        await refreshMacVmPool()
+        return slot
+    }
+
+    public func releaseMacVm(vmName: String, leaseId: String?, destroy: Bool, reset: Bool) async throws {
+        let engine = try macVmService()
+        try await engine.releaseMacVm(vmName: vmName, leaseId: leaseId, destroy: destroy, reset: reset)
+        await refreshMacVmPool()
+    }
+
+    @discardableResult
+    public func controlMacVm(vmName: String, leaseId: String?, action: MacVmControlAction) async throws -> MacVmSlot {
+        let engine = try macVmService()
+        let slot = try await engine.controlMacVm(vmName: vmName, leaseId: leaseId, action: action)
+        await refreshMacVmPool()
+        return slot
+    }
+
+    private func macVmService() throws -> any EngineService {
+        guard connection == .live || connection == .demo, macVmPool != nil else {
+            throw EngineError.daemon("The macOS VM pool is unavailable.")
+        }
+        return service
     }
 
     /// Fetch events newer than the last one shown (the whole recent list the first time).

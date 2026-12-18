@@ -1838,6 +1838,71 @@ public struct OffloadPolicy: Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - macOS VM pool
+
+public enum MacVmStatus: String, Codable, Sendable, Equatable, CaseIterable {
+    case provisioning, starting, running, stopping, resetting, available, failed
+}
+
+public enum MacVmControlAction: String, Codable, Sendable, Equatable {
+    case start, stop, reset, remove
+}
+
+// These models use Wire's snake_case key strategies, like the other control API models.
+public struct MacVmSlot: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(host):\(vmName)" }
+    public let schemaVersion: Int
+    public let vmName: String
+    public let host: String
+    public let baseImage: String
+    public let status: MacVmStatus
+    public let leaseId: String?
+    public let threadId: String?
+    public let owner: String?
+    public let pid: Int?
+    public let cpus: Int?
+    public let memoryGib: Int?
+    public let createdAt: UInt64
+    public let updatedAt: UInt64
+    public let expiresAt: String?
+    public let error: String?
+}
+
+public struct MacVmPoolStatus: Codable, Sendable, Equatable {
+    public let schemaVersion: Int
+    public let host: String
+    public let maxConcurrent: Int
+    public let activeCount: Int
+    public let unmanagedRunning: Int
+    public let availableSlots: Int
+    public let baseImage: String
+    public let baseImageReady: Bool
+    public let slots: [MacVmSlot]
+}
+
+public struct MacVmLeaseSpec: Codable, Sendable, Equatable {
+    public let threadId: String
+    public let owner: String?
+    public let baseImage: String?
+    public let preferredName: String?
+    public let start: Bool
+    public let ttlSecs: UInt64?
+    public let cpus: Int?
+    public let memoryGib: Int?
+
+    public init(threadId: String, owner: String? = nil, baseImage: String? = nil, preferredName: String? = nil,
+                start: Bool = true, ttlSecs: UInt64? = nil, cpus: Int? = nil, memoryGib: Int? = nil) {
+        self.threadId = threadId
+        self.owner = owner
+        self.baseImage = baseImage
+        self.preferredName = preferredName
+        self.start = start
+        self.ttlSecs = ttlSecs
+        self.cpus = cpus
+        self.memoryGib = memoryGib
+    }
+}
+
 public struct ActiveTunnel: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var containerName: String

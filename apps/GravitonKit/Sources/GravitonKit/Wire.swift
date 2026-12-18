@@ -4,6 +4,11 @@ import Foundation
 public enum EngineRequest: Encodable, Sendable, Equatable {
     case ping
     case engineInfo
+    case macVmPoolStatus
+    case macVmLease(MacVmLeaseSpec)
+    case macVmRenew(leaseId: String, ttlSecs: UInt64?)
+    case macVmRelease(vmName: String, leaseId: String?, destroy: Bool, reset: Bool)
+    case macVmAction(vmName: String, leaseId: String?, action: MacVmControlAction)
     case listContainers
     case listImages
     case listVolumes
@@ -81,6 +86,9 @@ public enum EngineRequest: Encodable, Sendable, Equatable {
     private enum Keys: String, CodingKey { case method, params }
     private struct IDParams: Encodable { let id: String }
     private struct NameParams: Encodable { let name: String }
+    private struct MacVmRenewParams: Encodable { let leaseId: String; let ttlSecs: UInt64? }
+    private struct MacVmReleaseParams: Encodable { let vmName: String; let leaseId: String?; let destroy: Bool; let reset: Bool }
+    private struct MacVmActionParams: Encodable { let vmName: String; let leaseId: String?; let action: MacVmControlAction }
     private struct CreateNetworkParams: Encodable {
         let name: String
         let internalOnly: Bool
@@ -164,6 +172,11 @@ public enum EngineRequest: Encodable, Sendable, Equatable {
         switch self {
         case .ping: "ping"
         case .engineInfo: "engine_info"
+        case .macVmPoolStatus: "mac_vm_pool_status"
+        case .macVmLease: "mac_vm_lease"
+        case .macVmRenew: "mac_vm_renew"
+        case .macVmRelease: "mac_vm_release"
+        case .macVmAction: "mac_vm_action"
         case .listContainers: "list_containers"
         case .listImages: "list_images"
         case .listVolumes: "list_volumes"
@@ -245,6 +258,15 @@ public enum EngineRequest: Encodable, Sendable, Equatable {
         try c.encode(method, forKey: .method)
         switch self {
         case .ping, .engineInfo, .listContainers, .listImages, .listVolumes, .networkInfo, .listNetworks, .listLogins, .pairBegin, .listDevices, .snapshotStatus, .snapshotClear, .listStackCheckpoints, .listWarmTemplates, .getPowerAndOffload, .listPortTunnels: break
+        case .macVmPoolStatus: break
+        case let .macVmLease(spec):
+            try c.encode(spec, forKey: .params)
+        case let .macVmRenew(leaseId, ttlSecs):
+            try c.encode(MacVmRenewParams(leaseId: leaseId, ttlSecs: ttlSecs), forKey: .params)
+        case let .macVmRelease(vmName, leaseId, destroy, reset):
+            try c.encode(MacVmReleaseParams(vmName: vmName, leaseId: leaseId, destroy: destroy, reset: reset), forKey: .params)
+        case let .macVmAction(vmName, leaseId, action):
+            try c.encode(MacVmActionParams(vmName: vmName, leaseId: leaseId, action: action), forKey: .params)
         case let .createNetwork(name, internalOnly, labels):
             try c.encode(CreateNetworkParams(name: name, internalOnly: internalOnly, labels: labels), forKey: .params)
         case let .removeNetwork(name):
@@ -328,6 +350,9 @@ public enum EngineRequest: Encodable, Sendable, Equatable {
 public enum EngineResponse: Decodable, Sendable {
     case pong(protocol: UInt32)
     case engine(EngineInfo)
+    case macVmPoolStatus(MacVmPoolStatus)
+    case macVmSlot(MacVmSlot)
+    case macVmReleased
     case containers([Container])
     case images([ImageInfo])
     case volumes([VolumeInfo])
@@ -425,6 +450,9 @@ public enum EngineResponse: Decodable, Sendable {
         switch type {
         case "pong": self = .pong(protocol: try c.decode(Pong.self, forKey: .data).protocol)
         case "engine": self = .engine(try c.decode(EngineInfo.self, forKey: .data))
+        case "mac_vm_pool_status": self = .macVmPoolStatus(try c.decode(MacVmPoolStatus.self, forKey: .data))
+        case "mac_vm_slot": self = .macVmSlot(try c.decode(MacVmSlot.self, forKey: .data))
+        case "mac_vm_released": self = .macVmReleased
         case "containers": self = .containers(try c.decode([Container].self, forKey: .data))
         case "images": self = .images(try c.decode([ImageInfo].self, forKey: .data))
         case "volumes": self = .volumes(try c.decode([VolumeInfo].self, forKey: .data))

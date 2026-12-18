@@ -22,8 +22,8 @@ use graviton_proto::frame::{Decoder, Frame};
 use remote::Target;
 use graviton_proto::{
     BuildSecret, BuildSpec, CommitSpec, ContainerStatus, ContainerSummary, ExecSpec, FileKind, ImagePushProgress,
-    LogLine, LogStream, OffloadPolicy, PortProtocol, PowerStatus, PullProgress, Request, Response, RestartPolicy,
-    RunSpec, decode_line, encode_line,
+    LogLine, LogStream, MacVmControlAction, MacVmLeaseSpec, MacVmPoolStatus, MacVmSlot, MacVmStatus, OffloadPolicy,
+    PortProtocol, PowerStatus, PullProgress, Request, Response, RestartPolicy, RunSpec, decode_line, encode_line,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -623,6 +623,11 @@ enum Command {
         /// Output machine-readable JSON instead of human-friendly text.
         #[arg(long)]
         json: bool,
+    },
+    /// Manage the macOS VM pool (`status`, `lease`, `renew`, `release`, `start`, `stop`, `reset`, `rm`).
+    Macvm {
+        #[command(subcommand)]
+        action: MacvmAction,
     },
     /// Parse and normalise an image reference (no daemon needed).
     Resolve { reference: String },
@@ -1880,6 +1885,9 @@ fn run(cli: Cli) -> Result<()> {
             Response::Revoked { id } => println!("{id} revoked"),
             other => unexpected(other)?,
         },
+        Command::Macvm { action } => {
+            handle_macvm(&mut client, &target, cli.host.as_deref(), action)?;
+        }
         Command::Resolve { .. }
         | Command::DockerEnv { .. }
         | Command::Completions { .. }
@@ -3743,6 +3751,39 @@ mod tests {
         assert!(matches!(hb.command, Command::Stack { action: StackAction::Hibernate { ref key, ref project } } if key == "branch-a" && project == "app"));
         let wt = Cli::try_parse_from(["grav", "warm-template", "save", "tpl-1", "c1"]).unwrap();
         assert!(matches!(wt.command, Command::WarmTemplate { action: WarmTemplateAction::Save { ref key, ref container } } if key == "tpl-1" && container == "c1"));
+
+        let mv_status = Cli::try_parse_from(["grav", "macvm", "ls", "--json"]).unwrap();
+        assert!(matches!(mv_status.command, Command::Macvm { action: MacvmAction::Status { json: true } }));
+
+        let mv_lease = Cli::try_parse_from([
+            "grav", "macvm", "lease", "--thread", "t-1", "--owner", "ci", "--base", "sonoma",
+            "--name", "slot-1", "--start", "--ttl", "1800", "--cpus", "4", "--memory", "8", "--json",
+        ]).unwrap();
+        assert!(matches!(
+            mv_lease.command,
+            Command::Macvm {
+                action: MacvmAction::Lease {
+                    ref thread,
+                    ref owner,
+                    ref base,
+                    ref name,
+                    start: true,
+                    ttl: Some(1800),
+                    cpus: Some(4),
+                    memory: Some(8),
+                    json: true,
+                }
+            } if thread == "t-1" && owner.as_deref() == Some("ci") && base.as_deref() == Some("sonoma") && name.as_deref() == Some("slot-1")
+        ));
+
+        let mv_renew = Cli::try_parse_from(["grav", "macvm", "renew", "lease-1", "--ttl", "900", "--json"]).unwrap();
+        assert!(matches!(mv_renew.command, Command::Macvm { action: MacvmAction::Renew { ref lease_id, ttl: Some(900), json: true } } if lease_id == "lease-1"));
+
+        let mv_rel = Cli::try_parse_from(["grav", "macvm", "release", "vm1", "--lease", "lease-1", "--no-reset", "--json"]).unwrap();
+        assert!(matches!(mv_rel.command, Command::Macvm { action: MacvmAction::Release { ref vm_name, ref lease, destroy: false, no_reset: true, json: true } } if vm_name == "vm1" && lease.as_deref() == Some("lease-1")));
+
+        let mv_start = Cli::try_parse_from(["grav", "macvm", "start", "vm1", "--lease", "l1", "--json"]).unwrap();
+        assert!(matches!(mv_start.command, Command::Macvm { action: MacvmAction::Start { ref vm_name, ref lease, json: true } } if vm_name == "vm1" && lease.as_deref() == Some("l1")));
     }
 
     #[test]
@@ -4181,4 +4222,289 @@ enum WarmTemplateAction {
     Ls,
     /// Delete a saved warm CI template.
     Rm { key: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum MacvmAction {
+    /// Show macOS VM pool capacity and slots.
+    #[command(visible_alias = "ls")]
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lease a macOS VM slot for a thread (with automatic remote failover if local is full).
+    Lease {
+        #[arg(long)]
+        thread: String,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        start: bool,
+        #[arg(long)]
+        ttl: Option<u64>,
+        #[arg(long)]
+        cpus: Option<u32>,
+        #[arg(long)]
+        memory: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Renew an active macOS VM lease.
+    Renew {
+        lease_id: String,
+        #[arg(long)]
+        ttl: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Release a macOS VM lease (resets slot back to available by default).
+    Release {
+        vm_name: String,
+        #[arg(long)]
+        lease: Option<String>,
+        #[arg(long)]
+        destroy: bool,
+        #[arg(long = "no-reset")]
+        no_reset: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a macOS VM slot.
+    Start {
+        vm_name: String,
+        #[arg(long)]
+        lease: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a macOS VM slot.
+    Stop {
+        vm_name: String,
+        #[arg(long)]
+        lease: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset a macOS VM slot back to its base image.
+    Reset {
+        vm_name: String,
+        #[arg(long)]
+        lease: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a macOS VM slot.
+    Rm {
+        vm_name: String,
+        #[arg(long)]
+        lease: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn handle_macvm(
+    client: &mut Client,
+    target: &Target,
+    explicit_host: Option<&str>,
+    action: MacvmAction,
+) -> Result<()> {
+    match action {
+        MacvmAction::Status { json } => match client.call(&Request::MacVmPoolStatus)? {
+            Response::MacVmPoolStatus(mut status) => {
+                if let Target::Remote(h) = target {
+                    if status.host == "local" {
+                        status.host = h.name.clone();
+                    }
+                }
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    print_macvm_pool_status(&status);
+                }
+            }
+            other => unexpected(other)?,
+        },
+        MacvmAction::Lease { thread, owner, base, name, start, ttl, cpus, memory, json } => {
+            let spec = MacVmLeaseSpec {
+                thread_id: thread,
+                owner,
+                base_image: base,
+                preferred_name: name,
+                start,
+                ttl_secs: ttl,
+                cpus,
+                memory_gib: memory,
+            };
+            match client.call(&Request::MacVmLease(spec.clone())) {
+                Ok(Response::MacVmSlot(mut slot)) => {
+                    if let Target::Remote(h) = target {
+                        if slot.host == "local" {
+                            slot.host = h.name.clone();
+                        }
+                    }
+                    print_macvm_slot(&slot, json)?;
+                }
+                Ok(other) => unexpected(other)?,
+                Err(local_err) => {
+                    let msg = local_err.to_string();
+                    if explicit_host.is_none() && !target.is_remote() && msg.contains("capacity_full") {
+                        let hosts = remote::Hosts::load()?;
+                        for h in hosts.hosts {
+                            let remote_target = Target::Remote(h.clone());
+                            let Ok(mut remote_client) = Client::connect(&remote_target) else {
+                                continue;
+                            };
+                            match remote_client.call(&Request::MacVmLease(spec.clone())) {
+                                Ok(Response::MacVmSlot(mut slot)) => {
+                                    if slot.host == "local" {
+                                        slot.host = h.name.clone();
+                                    }
+                                    if !json {
+                                        eprintln!("Local host at capacity; leased on remote host `{}`.", slot.host);
+                                    }
+                                    print_macvm_slot(&slot, json)?;
+                                    return Ok(());
+                                }
+                                Ok(_) | Err(_) => continue,
+                            }
+                        }
+                    }
+                    return Err(local_err);
+                }
+            }
+        }
+        MacvmAction::Renew { lease_id, ttl, json } => {
+            match client.call(&Request::MacVmRenew { lease_id, ttl_secs: ttl })? {
+                Response::MacVmSlot(mut slot) => {
+                    if let Target::Remote(h) = target {
+                        if slot.host == "local" {
+                            slot.host = h.name.clone();
+                        }
+                    }
+                    print_macvm_slot(&slot, json)?;
+                }
+                other => unexpected(other)?,
+            }
+        }
+        MacvmAction::Release { vm_name, lease, destroy, no_reset, json } => {
+            match client.call(&Request::MacVmRelease {
+                vm_name,
+                lease_id: lease,
+                destroy,
+                reset: !no_reset,
+            })? {
+                Response::MacVmReleased { vm_name, lease_id } => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "vm_name": vm_name,
+                                "lease_id": lease_id,
+                            }))?
+                        );
+                    } else {
+                        println!("Released {vm_name}");
+                    }
+                }
+                other => unexpected(other)?,
+            }
+        }
+        MacvmAction::Start { vm_name, lease, json } => {
+            run_macvm_action(client, target, vm_name, lease, MacVmControlAction::Start, json)?;
+        }
+        MacvmAction::Stop { vm_name, lease, json } => {
+            run_macvm_action(client, target, vm_name, lease, MacVmControlAction::Stop, json)?;
+        }
+        MacvmAction::Reset { vm_name, lease, json } => {
+            run_macvm_action(client, target, vm_name, lease, MacVmControlAction::Reset, json)?;
+        }
+        MacvmAction::Rm { vm_name, lease, json } => {
+            run_macvm_action(client, target, vm_name, lease, MacVmControlAction::Remove, json)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_macvm_action(
+    client: &mut Client,
+    target: &Target,
+    vm_name: String,
+    lease_id: Option<String>,
+    action: MacVmControlAction,
+    json: bool,
+) -> Result<()> {
+    match client.call(&Request::MacVmAction { vm_name, lease_id, action })? {
+        Response::MacVmSlot(mut slot) => {
+            if let Target::Remote(h) = target {
+                if slot.host == "local" {
+                    slot.host = h.name.clone();
+                }
+            }
+            print_macvm_slot(&slot, json)
+        }
+        other => unexpected(other),
+    }
+}
+
+fn print_macvm_slot(slot: &MacVmSlot, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(slot)?);
+    } else {
+        println!(
+            "{}  host={}  status={}  lease={}  thread={}  pid={}",
+            slot.vm_name,
+            slot.host,
+            macvm_status_str(slot.status),
+            slot.lease_id.as_deref().unwrap_or("—"),
+            slot.thread_id.as_deref().unwrap_or("—"),
+            slot.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
+        );
+    }
+    Ok(())
+}
+
+fn print_macvm_pool_status(status: &MacVmPoolStatus) {
+    println!(
+        "macOS VM Pool ({})  active={}/{}  unmanaged={}  available={}  base={} ({})",
+        status.host,
+        status.active_count,
+        status.max_concurrent,
+        status.unmanaged_running,
+        status.available_slots,
+        status.base_image,
+        if status.base_image_ready { "ready" } else { "not ready" },
+    );
+    if status.slots.is_empty() {
+        println!("(no managed slots)");
+        return;
+    }
+    println!("{:<18} {:<12} {:<18} {:<16} {:<8} EXPIRES", "VM", "STATUS", "LEASE", "THREAD", "PID");
+    for s in &status.slots {
+        println!(
+            "{:<18} {:<12} {:<18} {:<16} {:<8} {}",
+            s.vm_name,
+            macvm_status_str(s.status),
+            s.lease_id.as_deref().unwrap_or("—"),
+            s.thread_id.as_deref().unwrap_or("—"),
+            s.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
+            s.expires_at.as_deref().unwrap_or("—"),
+        );
+    }
+}
+
+fn macvm_status_str(status: MacVmStatus) -> &'static str {
+    match status {
+        MacVmStatus::Provisioning => "provisioning",
+        MacVmStatus::Starting => "starting",
+        MacVmStatus::Running => "running",
+        MacVmStatus::Stopping => "stopping",
+        MacVmStatus::Resetting => "resetting",
+        MacVmStatus::Available => "available",
+        MacVmStatus::Failed => "failed",
+    }
 }

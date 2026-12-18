@@ -145,12 +145,15 @@ struct GravitonMacApp: App {
 }
 
 enum Section: String, Hashable, CaseIterable, Identifiable {
-    case containers = "Containers", images = "Images", volumes = "Volumes", networks = "Networks", settings = "Settings"
+    case containers = "Containers"
+    case macVms = "macOS VMs"
+    case images = "Images", volumes = "Volumes", networks = "Networks", settings = "Settings"
     var id: String { rawValue }
 
     var symbol: String {
         switch self {
         case .containers: "shippingbox"
+        case .macVms: "desktopcomputer"
         case .images: "square.stack.3d.up"
         case .volumes: "internaldrive"
         case .networks: "network"
@@ -161,6 +164,7 @@ enum Section: String, Hashable, CaseIterable, Identifiable {
     var accent: Color {
         switch self {
         case .containers: G.indigo
+        case .macVms: G.violet
         case .images: G.sky
         case .volumes: G.amber
         case .networks: G.mint
@@ -171,6 +175,7 @@ enum Section: String, Hashable, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .containers: "Micro-VM containers, Compose stacks, logs & terminals"
+        case .macVms: "macOS VM leases and host capacity"
         case .images: "OCI images, builds & layer cache"
         case .volumes: "Persistent named volumes & host bind mounts"
         case .networks: "Switch networks, embedded DNS & published ports"
@@ -214,6 +219,7 @@ struct RootView: View {
                 Group {
                     switch section {
                     case .containers: ContainersScreen()
+                    case .macVms: MacVmsScreen()
                     case .images: ImagesScreen()
                     case .volumes: VolumesScreen()
                     case .networks: NetworksScreen()
@@ -483,6 +489,7 @@ struct Sidebar: View {
     private func count(for item: Section) -> Int? {
         switch item {
         case .containers: store.containers.count
+        case .macVms: store.macVmPool?.slots.count
         case .images: store.images.count
         case .volumes: store.volumes.count
         case .networks: store.networks.count

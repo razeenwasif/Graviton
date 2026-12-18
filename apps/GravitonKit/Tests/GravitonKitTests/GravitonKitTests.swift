@@ -2,6 +2,112 @@ import Foundation
 import Testing
 @testable import GravitonKit
 
+@Suite struct MacVmPoolTests {
+    private let slotJSON = #"{"base_image":"terminal-mac","cpus":4,"created_at":1700000000,"error":"boot failed","expires_at":"2025-01-01T00:00:00Z","host":"studio","lease_id":"lease-1","memory_gib":8,"owner":"Blazar thread","pid":42,"schema_version":1,"status":"failed","thread_id":"blazar","updated_at":1700000001,"vm_name":"terminal-mac-01"}"#
+
+    @Test func slotRoundTripsSnakeCase() throws {
+        let slot = try Wire.decoder.decode(MacVmSlot.self, from: Data(slotJSON.utf8))
+        #expect(slot.id == "studio:terminal-mac-01")
+        #expect(slot.status == .failed)
+        #expect(slot.memoryGib == 8)
+        #expect(String(decoding: try Wire.encoder.encode(slot), as: UTF8.self) == slotJSON)
+    }
+
+    @Test func poolRoundTripsSnakeCase() throws {
+        let json = """
+        {"active_count":0,"available_slots":1,"base_image":"terminal-mac","base_image_ready":true,"host":"studio","max_concurrent":2,"schema_version":1,"slots":[\(slotJSON)],"unmanaged_running":1}
+        """
+        let status = try Wire.decoder.decode(MacVmPoolStatus.self, from: Data(json.utf8))
+        #expect(status.maxConcurrent == 2)
+        #expect(status.unmanagedRunning == 1)
+        #expect(status.slots.first?.threadId == "blazar")
+        #expect(String(decoding: try Wire.encoder.encode(status), as: UTF8.self) == json)
+
+        let envelope = Data(#"{"type":"mac_vm_pool_status","data":\#(json)}"#.utf8)
+        guard case .macVmPoolStatus(let decoded) = try Wire.decoder.decode(EngineResponse.self, from: envelope) else {
+            Issue.record("expected mac_vm_pool_status"); return
+        }
+        #expect(decoded == status)
+        let slotEnvelope = Data(#"{"type":"mac_vm_slot","data":\#(slotJSON)}"#.utf8)
+        guard case .macVmSlot(let slot) = try Wire.decoder.decode(EngineResponse.self, from: slotEnvelope) else {
+            Issue.record("expected mac_vm_slot"); return
+        }
+        #expect(slot == status.slots.first)
+        let released = Data(#"{"type":"mac_vm_released","data":{"vm_name":"terminal-mac-01"}}"#.utf8)
+        guard case .macVmReleased = try Wire.decoder.decode(EngineResponse.self, from: released) else {
+            Issue.record("expected mac_vm_released"); return
+        }
+    }
+
+    @Test func requestsUseMethodAndParams() throws {
+        let cases: [(EngineRequest, String)] = [
+            (.macVmPoolStatus, #"{"method":"mac_vm_pool_status"}"#),
+            (.macVmLease(.init(threadId: "t", owner: "Blazar", baseImage: "terminal-mac", preferredName: "vm", start: true, ttlSecs: 60, cpus: 4, memoryGib: 8)),
+             #"{"method":"mac_vm_lease","params":{"base_image":"terminal-mac","cpus":4,"memory_gib":8,"owner":"Blazar","preferred_name":"vm","start":true,"thread_id":"t","ttl_secs":60}}"#),
+            (.macVmRenew(leaseId: "l", ttlSecs: 60),
+             #"{"method":"mac_vm_renew","params":{"lease_id":"l","ttl_secs":60}}"#),
+            (.macVmRelease(vmName: "vm", leaseId: nil, destroy: false, reset: true),
+             #"{"method":"mac_vm_release","params":{"destroy":false,"reset":true,"vm_name":"vm"}}"#),
+            (.macVmAction(vmName: "vm", leaseId: "l", action: .stop),
+             #"{"method":"mac_vm_action","params":{"action":"stop","lease_id":"l","vm_name":"vm"}}"#),
+        ]
+        for (request, json) in cases {
+            #expect(String(decoding: try Wire.line(request), as: UTF8.self) == json + "\n")
+        }
+    }
+
+    @Test @MainActor func storeRefreshesAfterVmMutations() async throws {
+        let store = EngineStore(useDaemon: false)
+        await store.refresh()
+        #expect(store.connection == .demo)
+        #expect(store.macVmPool?.activeCount == 1)
+
+        let leased = try await store.leaseMacVm(.init(threadId: "test", start: false))
+        #expect(leased.status == .available)
+        #expect(store.macVmPool?.slots.contains(leased) == true)
+
+        try await store.controlMacVm(vmName: leased.vmName, leaseId: leased.leaseId, action: .start)
+        #expect(store.macVmPool?.activeCount == 2)
+        try await store.controlMacVm(vmName: leased.vmName, leaseId: leased.leaseId, action: .stop)
+        #expect(store.macVmPool?.activeCount == 1)
+
+        try await store.releaseMacVm(vmName: leased.vmName, leaseId: leased.leaseId, destroy: true, reset: false)
+        #expect(store.macVmPool?.slots.contains { $0.id == leased.id } == false)
+    }
+
+    @Test func demoLeasesEnforceCapacityAndReleaseForReuse() async throws {
+        let engine = DemoEngine()
+        let initial = await engine.macVmPoolStatus()
+        #expect(initial.activeCount == 1)
+        #expect(initial.availableSlots == 1)
+        #expect(initial.slots.first?.owner == "Blazar thread")
+        let spec = MacVmLeaseSpec(threadId: "test", owner: "QA", cpus: 6, memoryGib: 12)
+        let leased = try await engine.leaseMacVm(spec)
+        #expect(leased.vmName == "terminal-mac-02")
+        #expect(leased.status == .running)
+        #expect(leased.cpus == 6)
+        #expect(leased.memoryGib == 12)
+        let leaseId = try #require(leased.leaseId)
+        #expect(await engine.macVmPoolStatus().availableSlots == 0)
+        await #expect(throws: EngineError.self) { try await engine.leaseMacVm(.init(threadId: "third")) }
+        await #expect(throws: EngineError.self) {
+            try await engine.releaseMacVm(vmName: leased.vmName, leaseId: "stale", destroy: false, reset: true)
+        }
+        try await engine.releaseMacVm(vmName: leased.vmName, leaseId: leaseId, destroy: false, reset: true)
+        let released = await engine.macVmPoolStatus()
+        #expect(released.activeCount == 1)
+        #expect(released.availableSlots == 1)
+        let clean = try #require(released.slots.first { $0.id == leased.id })
+        #expect(clean.status == .available)
+        #expect(clean.leaseId == nil)
+        #expect(clean.threadId == nil)
+        #expect(clean.owner == nil)
+        let reLeased = try await engine.leaseMacVm(.init(threadId: "next"))
+        #expect(reLeased.vmName == leased.vmName)
+        #expect(reLeased.leaseId != leaseId)
+    }
+}
+
 /// These JSON shapes must match `crates/graviton-proto` (see its tests).
 @Suite struct WireTests {
     @Test func encodesRequestsLikeRust() throws {
