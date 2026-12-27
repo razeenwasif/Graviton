@@ -1740,6 +1740,46 @@ pub struct MacVmPoolStatus {
     pub slots: Vec<MacVmSlot>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WinVmState {
+    Stopped,
+    Suspended,
+    Starting,
+    Running,
+    Stopping,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WinVmInfo {
+    pub name: String,
+    pub state: WinVmState,
+    pub backend: String,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon_target_mib: Option<u64>,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub disk_path: String,
+    pub has_saved_state: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WinVmInputAction {
+    Type { text: String },
+    Key { key: String },
+    Move { x: u32, y: u32 },
+    Click { x: u32, y: u32 },
+    DoubleClick { x: u32, y: u32 },
+    RightClick { x: u32, y: u32 },
+    Drag { x: u32, y: u32, x2: u32, y2: u32 },
+    Scroll { x: u32, y: u32, dy: i32 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacVmLeaseSpec {
     pub thread_id: String,
@@ -2069,6 +2109,25 @@ pub enum Request {
         lease_id: Option<String>,
         action: MacVmControlAction,
     },
+    /// Inspect the native Graviton Windows 11 ARM64 VM status.
+    WinVmStatus,
+    /// Start or resume the Windows 11 ARM64 VM (restoring compressed `.qvm.zst` state if present).
+    WinVmStart,
+    /// Hibernate the Windows 11 ARM64 VM to disk (`state.qvm.zst`) freeing 100% of host RAM.
+    WinVmSuspend,
+    /// Cleanly power off the Windows 11 ARM64 VM via ACPI (or hard stop on timeout).
+    WinVmStop,
+    /// Capture a JPEG screenshot of the Windows 11 desktop directly via hypervisor QMP.
+    WinVmScreenshot {
+        #[serde(default)]
+        quality: Option<u8>,
+    },
+    /// Deliver 1–20 keyboard/pointer actions to the Windows 11 VM via USB HID QMP.
+    WinVmInput {
+        #[serde(default)]
+        owner: Option<String>,
+        actions: Vec<WinVmInputAction>,
+    },
 }
 
 /// A daemon response. Serialises as `{"type": "...", "data": ...}`.
@@ -2163,6 +2222,16 @@ pub enum Response {
     MacVmPoolStatus(MacVmPoolStatus),
     MacVmSlot(MacVmSlot),
     MacVmReleased { vm_name: String, lease_id: Option<String> },
+    WinVmStatus(WinVmInfo),
+    WinVmScreenshot {
+        state: WinVmState,
+        width: u32,
+        height: u32,
+        jpeg_base64: String,
+    },
+    WinVmInputOk {
+        state: WinVmState,
+    },
     Error { message: String },
 }
 
@@ -3705,4 +3774,55 @@ mod tests {
         assert!(action_req.contains("\"method\":\"mac_vm_action\""));
         assert!(action_req.contains("\"action\":\"reset\""));
     }
+
+    #[test]
+    fn win_vm_protocol_roundtrip() {
+        let reqs = [
+            Request::WinVmStatus,
+            Request::WinVmStart,
+            Request::WinVmSuspend,
+            Request::WinVmStop,
+            Request::WinVmScreenshot { quality: Some(78) },
+            Request::WinVmInput {
+                owner: Some("panel".into()),
+                actions: vec![
+                    WinVmInputAction::Type { text: "hello".into() },
+                    WinVmInputAction::Key { key: "ctrl+c".into() },
+                    WinVmInputAction::Click { x: 640, y: 400 },
+                    WinVmInputAction::Scroll { x: 640, y: 400, dy: -3 },
+                ],
+            },
+        ];
+        for r in reqs {
+            let line = encode_line(&r);
+            assert_eq!(decode_line::<Request>(&line).unwrap(), r);
+        }
+        let resps = [
+            Response::WinVmStatus(WinVmInfo {
+                name: "Windows 11".into(),
+                state: WinVmState::Suspended,
+                backend: "qemu-hvf".into(),
+                cpus: 4,
+                memory_mib: 3584,
+                balloon_target_mib: Some(2048),
+                width: 1280,
+                height: 800,
+                pid: None,
+                disk_path: "/Volumes/Windows11Graviton/windows-11.raw".into(),
+                has_saved_state: true,
+            }),
+            Response::WinVmScreenshot {
+                state: WinVmState::Running,
+                width: 1280,
+                height: 800,
+                jpeg_base64: "/9j/4AAQ".into(),
+            },
+            Response::WinVmInputOk { state: WinVmState::Running },
+        ];
+        for r in resps {
+            let line = encode_line(&r);
+            assert_eq!(decode_line::<Response>(&line).unwrap(), r);
+        }
+    }
+
 }

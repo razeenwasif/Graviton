@@ -31,19 +31,19 @@ use objc2::AllocAnyThread;
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSFileHandle, NSNumber, NSString, NSUnderlyingErrorKey, NSURL};
 use objc2_virtualization::{
     VZBootLoader, VZDirectorySharingDeviceConfiguration, VZDiskImageCachingMode, VZDiskImageStorageDeviceAttachment,
-    VZDiskImageSynchronizationMode, VZEntropyDeviceConfiguration, VZFileHandleNetworkDeviceAttachment, VZFileSerialPortAttachment,
-    VZGenericMachineIdentifier, VZGenericPlatformConfiguration, VZLinuxBootLoader, VZLinuxRosettaAvailability,
+    VZDiskImageSynchronizationMode, VZEFIBootLoader, VZEFIVariableStore, VZEFIVariableStoreInitializationOptions, VZEntropyDeviceConfiguration, VZFileHandleNetworkDeviceAttachment, VZFileSerialPortAttachment,
+    VZGenericMachineIdentifier, VZGenericPlatformConfiguration, VZGraphicsDeviceConfiguration, VZKeyboardConfiguration, VZLinuxBootLoader, VZLinuxRosettaAvailability,
     VZLinuxRosettaDirectoryShare, VZMACAddress, VZMemoryBalloonDeviceConfiguration, VZMultipleDirectoryShare,
-    VZNATNetworkDeviceAttachment, VZNetworkDeviceAttachment, VZNetworkDeviceConfiguration, VZPlatformConfiguration,
+    VZNATNetworkDeviceAttachment, VZNVMExpressControllerDeviceConfiguration, VZNetworkDeviceAttachment, VZNetworkDeviceConfiguration, VZPlatformConfiguration, VZPointingDeviceConfiguration,
     VZSerialPortAttachment, VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare, VZSocketDeviceConfiguration,
-    VZStorageDeviceAttachment, VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
+    VZStorageDeviceAttachment, VZStorageDeviceConfiguration, VZUSBKeyboardConfiguration, VZUSBMassStorageDeviceConfiguration, VZUSBScreenCoordinatePointingDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
     VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
-    VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
+    VZVirtioGraphicsDeviceConfiguration, VZVirtioGraphicsScanoutConfiguration, VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
     VZVirtioTraditionalMemoryBalloonDevice, VZVirtioTraditionalMemoryBalloonDeviceConfiguration, VZVirtualMachine,
     VZVirtualMachineConfiguration, VZVirtualMachineState,
 };
 
-use crate::{Hypervisor, NetworkMode, VmConfig, VmHandle, VmState, VmmError};
+use crate::{BootMode, DiskBus, Hypervisor, NetworkMode, VmConfig, VmHandle, VmState, VmmError};
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -142,14 +142,26 @@ impl AppleHypervisor {
         Ok(vm)
     }
 
+    pub fn validate_config(config: &VmConfig, require_save_restore: bool) -> Result<(), VmmError> {
+        config.validate()?;
+        if !Self::is_supported() {
+            return Err(VmmError::Unavailable("Virtualization.framework reports this Mac can't run VMs".into()));
+        }
+        let console_log = config.console_log.clone().unwrap_or_else(|| std::env::temp_dir().join("graviton-validate-console.log"));
+        unsafe { build_configuration(config, &console_log, require_save_restore) }?;
+        Ok(())
+    }
+
     fn prepare_vm(&self, config: &VmConfig, require_save_restore: bool) -> Result<AppleVm, VmmError> {
         config.validate()?;
         if !Self::is_supported() {
             return Err(VmmError::Unavailable("Virtualization.framework reports this Mac can't run VMs".into()));
         }
-        for (what, path) in [("kernel", &config.kernel), ("initrd", &config.initrd)] {
-            if !path.is_file() {
-                return Err(VmmError::Framework(format!("{what} not found at {} (run scripts/build-guest.sh)", path.display())));
+        if matches!(config.boot_mode, BootMode::Linux) {
+            for (what, path) in [("kernel", &config.kernel), ("initrd", &config.initrd)] {
+                if !path.is_file() {
+                    return Err(VmmError::Framework(format!("{what} not found at {} (run scripts/build-guest.sh)", path.display())));
+                }
             }
         }
         let console_log = config.console_log.clone().unwrap_or_else(|| std::env::temp_dir().join("graviton-console.log"));
@@ -402,23 +414,45 @@ unsafe fn build_configuration(
     require_save_restore: bool,
 ) -> Result<Retained<VZVirtualMachineConfiguration>, VmmError> {
     unsafe {
-        let boot = VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &file_url(&config.kernel));
-        boot.setInitialRamdiskURL(Some(&file_url(&config.initrd)));
-        let mut cmdline = if config.cmdline.split_whitespace().any(|tok| tok.starts_with("nr_cpus=")) {
-            config.cmdline.clone()
-        } else if config.cmdline.is_empty() {
-            format!("nr_cpus={}", config.cpus)
-        } else {
-            format!("{} nr_cpus={}", config.cmdline, config.cpus)
-        };
-        if config.network == NetworkMode::None && !cmdline.split_whitespace().any(|tok| tok == "graviton.no_nat=1") {
-            cmdline.push_str(" graviton.no_nat=1");
-        }
-        boot.setCommandLine(&NSString::from_str(&cmdline));
-
         let c = VZVirtualMachineConfiguration::new();
-        let boot: &VZBootLoader = &boot;
-        c.setBootLoader(Some(boot));
+        match &config.boot_mode {
+            BootMode::Linux => {
+                let boot = VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &file_url(&config.kernel));
+                boot.setInitialRamdiskURL(Some(&file_url(&config.initrd)));
+                let mut cmdline = if config.cmdline.split_whitespace().any(|tok| tok.starts_with("nr_cpus=")) {
+                    config.cmdline.clone()
+                } else if config.cmdline.is_empty() {
+                    format!("nr_cpus={}", config.cpus)
+                } else {
+                    format!("{} nr_cpus={}", config.cmdline, config.cpus)
+                };
+                if config.network == NetworkMode::None && !cmdline.split_whitespace().any(|tok| tok == "graviton.no_nat=1") {
+                    cmdline.push_str(" graviton.no_nat=1");
+                }
+                boot.setCommandLine(&NSString::from_str(&cmdline));
+                let boot: &VZBootLoader = &boot;
+                c.setBootLoader(Some(boot));
+            }
+            BootMode::Efi { variable_store } => {
+                let store = if variable_store.is_file() {
+                    VZEFIVariableStore::initWithURL(VZEFIVariableStore::alloc(), &file_url(variable_store))
+                } else {
+                    if let Some(parent) = variable_store.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    VZEFIVariableStore::initCreatingVariableStoreAtURL_options_error(
+                        VZEFIVariableStore::alloc(),
+                        &file_url(variable_store),
+                        VZEFIVariableStoreInitializationOptions::AllowOverwrite,
+                    )
+                    .map_err(|e| VmmError::Framework(format!("EFI variable store {}: {}", variable_store.display(), e.localizedDescription())))?
+                };
+                let boot = VZEFIBootLoader::new();
+                boot.setVariableStore(Some(&store));
+                let boot: &VZBootLoader = &boot;
+                c.setBootLoader(Some(boot));
+            }
+        }
         c.setCPUCount(config.cpus as usize);
         c.setMemorySize(config.memory_mib * 1024 * 1024);
         let platform = VZGenericPlatformConfiguration::new();
@@ -534,50 +568,42 @@ unsafe fn build_configuration(
             c.setDirectorySharingDevices(&NSArray::from_retained_slice(&shares));
         }
 
-        // `/dev/vda`: read-write container scratch disk (uncached on host to avoid double caching).
-        // `/dev/vdb`: optional read-only EROFS image disk shared across containers (`lowerdir`).
         let mut storage: Vec<Retained<VZStorageDeviceConfiguration>> = Vec::new();
         if !config.rootfs.as_os_str().is_empty() {
-            let disk = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
-                VZDiskImageStorageDeviceAttachment::alloc(),
-                &file_url(&config.rootfs),
-                false,
-                VZDiskImageCachingMode::Uncached,
-                VZDiskImageSynchronizationMode::None,
-            )
-            .map_err(|e| VmmError::Framework(format!("disk {}: {}", config.rootfs.display(), e.localizedDescription())))?;
-            let disk: &VZStorageDeviceAttachment = &disk;
-            let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(VZVirtioBlockDeviceConfiguration::alloc(), disk);
-            storage.push(block.into_super());
+            let caching = match config.boot_mode {
+                BootMode::Linux => VZDiskImageCachingMode::Uncached,
+                BootMode::Efi { .. } => VZDiskImageCachingMode::Automatic,
+            };
+            storage.push(attach_disk("disk", &config.rootfs, config.rootfs_bus, false, caching)?);
         }
         if let Some(img) = &config.image_disk {
-            let disk = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
-                VZDiskImageStorageDeviceAttachment::alloc(),
-                &file_url(img),
-                true,
-                VZDiskImageCachingMode::Cached,
-                VZDiskImageSynchronizationMode::None,
-            )
-            .map_err(|e| VmmError::Framework(format!("image disk {}: {}", img.display(), e.localizedDescription())))?;
-            let disk: &VZStorageDeviceAttachment = &disk;
-            let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(VZVirtioBlockDeviceConfiguration::alloc(), disk);
-            storage.push(block.into_super());
+            storage.push(attach_disk("image disk", img, DiskBus::VirtioBlk, true, VZDiskImageCachingMode::Cached)?);
         }
         if let Some(cache) = &config.cache_disk {
-            let disk = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
-                VZDiskImageStorageDeviceAttachment::alloc(),
-                &file_url(cache),
-                false,
-                VZDiskImageCachingMode::Uncached,
-                VZDiskImageSynchronizationMode::None,
-            )
-            .map_err(|e| VmmError::Framework(format!("cache disk {}: {}", cache.display(), e.localizedDescription())))?;
-            let disk: &VZStorageDeviceAttachment = &disk;
-            let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(VZVirtioBlockDeviceConfiguration::alloc(), disk);
-            storage.push(block.into_super());
+            storage.push(attach_disk("cache disk", cache, DiskBus::VirtioBlk, false, VZDiskImageCachingMode::Uncached)?);
+        }
+        for extra in &config.extra_disks {
+            let caching = if extra.read_only { VZDiskImageCachingMode::Cached } else { VZDiskImageCachingMode::Automatic };
+            storage.push(attach_disk("extra disk", &extra.path, extra.bus, extra.read_only, caching)?);
         }
         if !storage.is_empty() {
             c.setStorageDevices(&NSArray::<VZStorageDeviceConfiguration>::from_retained_slice(&storage));
+        }
+        if let Some(disp) = config.display {
+            let scanout = VZVirtioGraphicsScanoutConfiguration::initWithWidthInPixels_heightInPixels(
+                VZVirtioGraphicsScanoutConfiguration::alloc(),
+                disp.width_px as isize,
+                disp.height_px as isize,
+            );
+            let gpu = VZVirtioGraphicsDeviceConfiguration::new();
+            gpu.setScanouts(&NSArray::from_retained_slice(&[scanout]));
+            c.setGraphicsDevices(&NSArray::<VZGraphicsDeviceConfiguration>::from_retained_slice(&[gpu.into_super()]));
+            c.setKeyboards(&NSArray::<VZKeyboardConfiguration>::from_retained_slice(&[
+                VZUSBKeyboardConfiguration::new().into_super(),
+            ]));
+            c.setPointingDevices(&NSArray::<VZPointingDeviceConfiguration>::from_retained_slice(&[
+                VZUSBScreenCoordinatePointingDeviceConfiguration::new().into_super(),
+            ]));
         }
 
         c.validateWithError()
@@ -733,5 +759,95 @@ mod tests {
             12,
             "The virtual machine configuration is incompatible with the saved state."
         ));
+    }
+}
+
+unsafe fn attach_disk(
+    label: &str,
+    path: &Path,
+    bus: DiskBus,
+    read_only: bool,
+    caching: VZDiskImageCachingMode,
+) -> Result<Retained<VZStorageDeviceConfiguration>, VmmError> {
+    unsafe {
+        let sync = if read_only {
+            VZDiskImageSynchronizationMode::None
+        } else {
+            match bus {
+                DiskBus::VirtioBlk => VZDiskImageSynchronizationMode::None,
+                DiskBus::Nvme | DiskBus::UsbMassStorage => VZDiskImageSynchronizationMode::Full,
+            }
+        };
+        let disk = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
+            VZDiskImageStorageDeviceAttachment::alloc(),
+            &file_url(path),
+            read_only,
+            caching,
+            sync,
+        )
+        .map_err(|e| VmmError::Framework(format!("{label} {}: {}", path.display(), e.localizedDescription())))?;
+        let disk: &VZStorageDeviceAttachment = &disk;
+        Ok(match bus {
+            DiskBus::VirtioBlk => {
+                VZVirtioBlockDeviceConfiguration::initWithAttachment(VZVirtioBlockDeviceConfiguration::alloc(), disk).into_super()
+            }
+            DiskBus::Nvme => {
+                VZNVMExpressControllerDeviceConfiguration::initWithAttachment(VZNVMExpressControllerDeviceConfiguration::alloc(), disk)
+                    .into_super()
+            }
+            DiskBus::UsbMassStorage => {
+                VZUSBMassStorageDeviceConfiguration::initWithAttachment(VZUSBMassStorageDeviceConfiguration::alloc(), disk).into_super()
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod efi_tests {
+    use super::*;
+    use crate::VmIdentity;
+
+    #[test]
+    fn efi_virtio_and_nvme_configs_validate() {
+        if !AppleHypervisor::is_supported() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("graviton-efi-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk = dir.join("win11.raw");
+        let nvram = dir.join("nvram.bin");
+        std::fs::File::create(&disk).unwrap().set_len(64 * 1024 * 1024).unwrap();
+
+        let id = VmIdentity {
+            machine_id: AppleHypervisor::new_machine_id(),
+            nat_mac: Some("02:47:72:57:49:4e".into()),
+            switch_mac: None,
+        };
+
+        let mut nvme = VmConfig::efi(&nvram, &disk);
+        nvme.identity = Some(id.clone());
+        nvme.console_log = Some(dir.join("nvme.log"));
+        match AppleHypervisor::validate_config(&nvme, false) {
+            Ok(()) => {}
+            Err(VmmError::Framework(msg)) if msg.contains("com.apple.security.virtualization") => {
+                eprintln!("Skipping VZ validation (unsigned test binary): {msg}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("NVMe EFI must validate: {e}"),
+        }
+        eprintln!("NVMe save/restore: {:?}", AppleHypervisor::validate_config(&nvme, true));
+
+        let mut virtio = VmConfig::efi(&nvram, &disk);
+        virtio.rootfs_bus = DiskBus::VirtioBlk;
+        virtio.identity = Some(id);
+        virtio.console_log = Some(dir.join("virtio.log"));
+        AppleHypervisor::validate_config(&virtio, false).expect("VirtioBlk EFI must validate");
+        let vr = AppleHypervisor::validate_config(&virtio, true);
+        eprintln!("VirtioBlk save/restore: {:?}", vr);
+        vr.expect("VirtioBlk EFI must support .vzsave");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

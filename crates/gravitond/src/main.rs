@@ -24,6 +24,7 @@ mod runtime;
 mod snapshot;
 mod switch;
 mod upload;
+mod win_vm;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -1316,6 +1317,9 @@ pub(crate) async fn handle(request: Request, backend: &Backend) -> Response {
                 Request::MacVmLease(_) | Request::MacVmRenew { .. } | Request::MacVmRelease { .. } | Request::MacVmAction { .. } => {
                     Response::Error { message: "[host_unavailable] macOS VM pool is unavailable in --demo mode".into() }
                 }
+                Request::WinVmStatus | Request::WinVmStart | Request::WinVmSuspend | Request::WinVmStop | Request::WinVmScreenshot { .. } | Request::WinVmInput { .. } => {
+                    Response::Error { message: "[host_unavailable] Windows VM is unavailable in --demo mode".into() }
+                }
                 _ => Response::Error { message: "gravitond is serving demo data; restart it without --demo to pull, run, exec and browse files".into() },
             }
         }
@@ -1487,6 +1491,22 @@ pub(crate) async fn handle(request: Request, backend: &Backend) -> Response {
                             engine.ensure_ram_budget(ram_budget::DEFAULT_MACVM_MEMORY_MIB, Some(&vm_name));
                         }
                         Response::MacVmSlot(engine.mac_vms.action(&vm_name, lease_id.as_deref(), action)?)
+                    }
+                    Request::WinVmStatus => Response::WinVmStatus(engine.win_vm.status()),
+                    Request::WinVmStart => {
+                        let req_mib = engine.win_vm.configured_memory_mib();
+                        engine.ensure_ram_budget(req_mib, Some("__win_vm__"));
+                        Response::WinVmStatus(engine.win_vm.start()?)
+                    }
+                    Request::WinVmSuspend => Response::WinVmStatus(engine.win_vm.suspend()?),
+                    Request::WinVmStop => Response::WinVmStatus(engine.win_vm.stop()?),
+                    Request::WinVmScreenshot { quality } => {
+                        let (width, height, jpeg_base64) = engine.win_vm.screenshot(quality)?;
+                        Response::WinVmScreenshot { state: graviton_proto::WinVmState::Running, width, height, jpeg_base64 }
+                    }
+                    Request::WinVmInput { owner, actions } => {
+                        engine.win_vm.input(owner.as_deref().unwrap_or("panel"), &actions)?;
+                        Response::WinVmInputOk { state: graviton_proto::WinVmState::Running }
                     }
                     Request::Exec(_)
                     | Request::GetArchive { .. }
