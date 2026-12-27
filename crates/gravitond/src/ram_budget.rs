@@ -143,7 +143,7 @@ pub fn plan_reclamation(
     let mut hibernate_mac_vms = Vec::new();
     let mut suspend_parallels = Vec::new();
     if projected > budget_mib {
-        let mut candidates: Vec<&MacVmAllocation> = running_mac_vms.iter().filter(|m| exclude_mac_vm.map_or(true, |ex| m.vm_name != ex)).collect();
+        let mut candidates: Vec<&MacVmAllocation> = running_mac_vms.iter().filter(|m| exclude_mac_vm.is_none_or(|ex| m.vm_name != ex)).collect();
         candidates.sort_by_key(|m| (m.leased, m.updated_at));
         for m in candidates {
             if projected <= budget_mib { break; }
