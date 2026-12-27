@@ -18,6 +18,7 @@ mod mac_vm;
 mod migrate;
 mod persistence;
 mod push;
+mod ram_budget;
 mod remote;
 mod runtime;
 mod snapshot;
@@ -1466,7 +1467,13 @@ pub(crate) async fn handle(request: Request, backend: &Backend) -> Response {
                     Request::Inspect { id } => Response::Details(Box::new(engine.inspect(&id)?)),
                     Request::Events { since, limit } => Response::Events(engine.events.since(since, limit)),
                     Request::MacVmPoolStatus => Response::MacVmPoolStatus(engine.mac_vms.status()?),
-                    Request::MacVmLease(spec) => Response::MacVmSlot(engine.mac_vms.lease(spec)?),
+                    Request::MacVmLease(spec) => {
+                        if spec.start {
+                            let req_mib = spec.memory_gib.map(|g| u64::from(g) * 1024).unwrap_or(ram_budget::DEFAULT_MACVM_MEMORY_MIB);
+                            engine.ensure_ram_budget(req_mib, spec.preferred_name.as_deref());
+                        }
+                        Response::MacVmSlot(engine.mac_vms.lease(spec)?)
+                    }
                     Request::MacVmRenew { lease_id, ttl_secs } => {
                         Response::MacVmSlot(engine.mac_vms.renew(&lease_id, ttl_secs)?)
                     }
@@ -1476,6 +1483,9 @@ pub(crate) async fn handle(request: Request, backend: &Backend) -> Response {
                         Response::MacVmReleased { vm_name, lease_id }
                     }
                     Request::MacVmAction { vm_name, lease_id, action } => {
+                        if matches!(action, graviton_proto::MacVmControlAction::Start) {
+                            engine.ensure_ram_budget(ram_budget::DEFAULT_MACVM_MEMORY_MIB, Some(&vm_name));
+                        }
                         Response::MacVmSlot(engine.mac_vms.action(&vm_name, lease_id.as_deref(), action)?)
                     }
                     Request::Exec(_)

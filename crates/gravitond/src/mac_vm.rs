@@ -48,6 +48,7 @@ pub trait TerminalMacRunner: Send + Sync {
     ) -> Result<TerminalMacVmInfo>;
     fn start_vm(&self, vm_name: &str) -> Result<TerminalMacVmInfo>;
     fn stop_vm(&self, vm_name: &str, disposable: bool) -> Result<()>;
+    fn hibernate_vm(&self, vm_name: &str) -> Result<()> { self.stop_vm(vm_name, false) }
     fn reset_vm(&self, vm_name: &str, base_image: &str) -> Result<()>;
     fn remove_vm(&self, vm_name: &str) -> Result<()>;
 }
@@ -358,9 +359,13 @@ impl TerminalMacRunner for CliTerminalMacRunner {
     }
 
     fn stop_vm(&self, vm_name: &str, disposable: bool) -> Result<()> {
-        stop_and_confirm(vm_name, disposable, std::time::Duration::from_secs(15), |args| {
-            self.run_json(args)
-        })
+        stop_and_confirm(vm_name, disposable, std::time::Duration::from_secs(15), |args| self.run_json(args))
+    }
+    fn hibernate_vm(&self, vm_name: &str) -> Result<()> {
+        match self.run_json(&["hibernate", vm_name, "--json"]) {
+            Ok(_) => Ok(()),
+            Err(err) => { eprintln!("mac_vm: hibernate {vm_name} failed ({err:#}); falling back to stop"); self.stop_vm(vm_name, false) }
+        }
     }
 
     fn reset_vm(&self, vm_name: &str, base_image: &str) -> Result<()> {
@@ -746,6 +751,42 @@ impl MacVmPool {
         Ok(out)
     }
 
+    pub fn running_allocations(&self) -> Vec<crate::ram_budget::MacVmAllocation> {
+        let mut inner = self.inner.lock().unwrap();
+        let _ = self.reconcile_locked(&mut inner);
+        let now = now_unix_secs();
+        inner.slots.values().filter(|s| s.status == MacVmStatus::Running).map(|s| {
+            let leased = s.lease_id.is_some() && !is_expired(s.expires_at.as_deref(), now);
+            let memory_mib = s.memory_gib.map(|g| u64::from(g) * 1024).unwrap_or(crate::ram_budget::DEFAULT_MACVM_MEMORY_MIB);
+            crate::ram_budget::MacVmAllocation { vm_name: s.vm_name.clone(), memory_mib, leased, updated_at: s.updated_at }
+        }).collect()
+    }
+    pub fn hibernate_slot(&self, vm_name: &str) -> Result<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        let _ = self.reconcile_locked(&mut inner);
+        if inner.slots.get(vm_name).map(|s| s.status) != Some(MacVmStatus::Running) { return Ok(false); }
+        self.runner.hibernate_vm(vm_name)?;
+        let now = now_unix_secs();
+        if let Some(slot) = inner.slots.get_mut(vm_name) { slot.status = MacVmStatus::Available; slot.pid = None; slot.updated_at = now; }
+        self.save_locked(&inner)?;
+        Ok(true)
+    }
+    pub fn sweep_idle_hibernation(&self, idle_secs: u64) -> Vec<String> {
+        if idle_secs == 0 { return Vec::new(); }
+        let mut inner = self.inner.lock().unwrap();
+        if self.reconcile_locked(&mut inner).is_err() { return Vec::new(); }
+        let now = now_unix_secs();
+        let idle: Vec<String> = inner.slots.values().filter(|s| s.status == MacVmStatus::Running && now.saturating_sub(s.updated_at) >= idle_secs).map(|s| s.vm_name.clone()).collect();
+        let mut out = Vec::new();
+        for name in idle {
+            if self.runner.hibernate_vm(&name).is_ok() {
+                if let Some(slot) = inner.slots.get_mut(&name) { slot.status = MacVmStatus::Available; slot.pid = None; slot.updated_at = now; }
+                out.push(name);
+            }
+        }
+        if !out.is_empty() { let _ = self.save_locked(&inner); }
+        out
+    }
     fn reconcile_locked(&self, inner: &mut PoolInner) -> Result<(usize, bool)> {
         let live_vms = self.runner.list_vms()?;
         let now = now_unix_secs();
@@ -1393,5 +1434,22 @@ mod tests {
         assert_eq!(parsed[1].name, "terminal-mac-01");
         assert_eq!(parsed[1].status, "running");
         assert_eq!(parsed[1].pid, Some(12345));
+    }
+
+    #[test]
+    fn sweep_idle_hibernation_only_hibernates_idle_running_slots() {
+        let runner = Arc::new(MockRunner::new());
+        let pool = MacVmPool::with_runner(temp_state_path(), "mini", runner.clone()).unwrap();
+        let slot = pool.lease(MacVmLeaseSpec { thread_id: "t-idle".into(), owner: Some("test".into()), preferred_name: None, base_image: None, cpus: Some(4), memory_gib: Some(3), ttl_secs: Some(3600), start: true }).unwrap();
+        assert_eq!(slot.status, MacVmStatus::Running);
+        assert!(pool.sweep_idle_hibernation(300).is_empty());
+        { let mut inner = pool.inner.lock().unwrap(); inner.slots.get_mut(&slot.vm_name).unwrap().updated_at = now_unix_secs().saturating_sub(600); }
+        let hibernated = pool.sweep_idle_hibernation(300);
+        assert_eq!(hibernated, vec![slot.vm_name.clone()]);
+        let status = pool.status().unwrap();
+        let after = status.slots.iter().find(|s| s.vm_name == slot.vm_name).unwrap();
+        assert_eq!(after.status, MacVmStatus::Available);
+        assert_eq!(after.pid, None);
+        assert_eq!(after.lease_id, slot.lease_id);
     }
 }
