@@ -6,6 +6,32 @@ use thiserror::Error;
 pub const MIN_MEMORY_MIB: u64 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootMode {
+    Linux,
+    Efi { variable_store: PathBuf },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskBus {
+    VirtioBlk,
+    Nvme,
+    UsbMassStorage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraDisk {
+    pub path: PathBuf,
+    pub bus: DiskBus,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayConfig {
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkMode {
     /// No network device.
     None,
@@ -34,6 +60,7 @@ pub struct VmIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmConfig {
+    pub boot_mode: BootMode,
     pub cpus: u32,
     pub memory_mib: u64,
     pub kernel: PathBuf,
@@ -41,10 +68,13 @@ pub struct VmConfig {
     /// A disk image attached read-write as the guest's `/dev/vda`, where the
     /// agent keeps containers' files; empty for none.
     pub rootfs: PathBuf,
+    pub rootfs_bus: DiskBus,
     /// Optional read-only EROFS image attached as `/dev/vdb` (`lowerdir` for overlayfs).
     pub image_disk: Option<PathBuf>,
     /// Optional read-write ext4 build-cache disk attached as `/dev/vdc`.
     pub cache_disk: Option<PathBuf>,
+    pub extra_disks: Vec<ExtraDisk>,
+    pub display: Option<DisplayConfig>,
     pub cmdline: String,
     pub network: NetworkMode,
     pub shares: Vec<SharedDirectory>,
@@ -78,20 +108,52 @@ pub enum ConfigError {
     DuplicateTag(String),
     #[error("virtiofs tag `{0}` must be 1-36 characters of [A-Za-z0-9_-]")]
     BadTag(String),
+    #[error("display dimensions must be at least 640x480 (got {0}x{1})")]
+    BadDisplay(u32, u32),
 }
 
 impl VmConfig {
     /// Defaults for a single-container VM.
     pub fn new(kernel: impl Into<PathBuf>, initrd: impl Into<PathBuf>, rootfs: impl Into<PathBuf>) -> Self {
         Self {
+            boot_mode: BootMode::Linux,
             cpus: 2,
             memory_mib: 1024,
             kernel: kernel.into(),
             initrd: initrd.into(),
             rootfs: rootfs.into(),
+            rootfs_bus: DiskBus::VirtioBlk,
             image_disk: None,
             cache_disk: None,
+            extra_disks: Vec::new(),
+            display: None,
             cmdline: "console=hvc0 quiet panic=-1".into(),
+            network: NetworkMode::Nat,
+            shares: Vec::new(),
+            multi_share_tag: None,
+            rosetta: false,
+            balloon: true,
+            identity: None,
+            console_log: None,
+            switch_port: None,
+        }
+    }
+
+    /// Defaults for a UEFI ARM64 guest (e.g. Windows 11 ARM64).
+    pub fn efi(variable_store: impl Into<PathBuf>, disk: impl Into<PathBuf>) -> Self {
+        Self {
+            boot_mode: BootMode::Efi { variable_store: variable_store.into() },
+            cpus: 4,
+            memory_mib: 4096,
+            kernel: PathBuf::new(),
+            initrd: PathBuf::new(),
+            rootfs: disk.into(),
+            rootfs_bus: DiskBus::Nvme,
+            image_disk: None,
+            cache_disk: None,
+            extra_disks: Vec::new(),
+            display: Some(DisplayConfig { width_px: 1280, height_px: 800 }),
+            cmdline: String::new(),
             network: NetworkMode::Nat,
             shares: Vec::new(),
             multi_share_tag: None,
@@ -109,6 +171,11 @@ impl VmConfig {
         }
         if self.memory_mib < MIN_MEMORY_MIB {
             return Err(ConfigError::Memory(self.memory_mib));
+        }
+        if let Some(d) = self.display {
+            if d.width_px < 640 || d.height_px < 480 {
+                return Err(ConfigError::BadDisplay(d.width_px, d.height_px));
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for share in &self.shares {

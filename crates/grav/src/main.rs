@@ -22,7 +22,7 @@ use graviton_proto::frame::{Decoder, Frame};
 use remote::Target;
 use graviton_proto::{
     BuildSecret, BuildSpec, CommitSpec, ContainerStatus, ContainerSummary, ExecSpec, FileKind, ImagePushProgress,
-    LogLine, LogStream, MacVmControlAction, MacVmLeaseSpec, MacVmPoolStatus, MacVmSlot, MacVmStatus, OffloadPolicy,
+    LogLine, LogStream, MacVmControlAction, MacVmLeaseSpec, MacVmPoolStatus, MacVmSlot, MacVmStatus, WinVmInfo, WinVmInputAction, WinVmState, OffloadPolicy,
     PortProtocol, PowerStatus, PullProgress, Request, Response, RestartPolicy, RunSpec, decode_line, encode_line,
 };
 
@@ -628,6 +628,11 @@ enum Command {
     Macvm {
         #[command(subcommand)]
         action: MacvmAction,
+    },
+    /// Manage the native Windows 11 ARM64 VM (`status`, `start`, `suspend`, `stop`, `screenshot`, `input`).
+    Win {
+        #[command(subcommand)]
+        action: WinAction,
     },
     /// Parse and normalise an image reference (no daemon needed).
     Resolve { reference: String },
@@ -1887,6 +1892,9 @@ fn run(cli: Cli) -> Result<()> {
         },
         Command::Macvm { action } => {
             handle_macvm(&mut client, &target, cli.host.as_deref(), action)?;
+        }
+        Command::Win { action } => {
+            handle_win(&mut client, action)?;
         }
         Command::Resolve { .. }
         | Command::DockerEnv { .. }
@@ -3752,6 +3760,10 @@ mod tests {
         let wt = Cli::try_parse_from(["grav", "warm-template", "save", "tpl-1", "c1"]).unwrap();
         assert!(matches!(wt.command, Command::WarmTemplate { action: WarmTemplateAction::Save { ref key, ref container } } if key == "tpl-1" && container == "c1"));
 
+        let win_st = Cli::try_parse_from(["grav", "win", "status", "--json"]).unwrap();
+        assert!(matches!(win_st.command, Command::Win { action: WinAction::Status { json: true } }));
+        let win_ss = Cli::try_parse_from(["grav", "win", "screenshot", "--quality", "80", "--json"]).unwrap();
+        assert!(matches!(win_ss.command, Command::Win { action: WinAction::Screenshot { quality: 80, json: true } }));
         let mv_status = Cli::try_parse_from(["grav", "macvm", "ls", "--json"]).unwrap();
         assert!(matches!(mv_status.command, Command::Macvm { action: MacvmAction::Status { json: true } }));
 
@@ -4222,6 +4234,137 @@ enum WarmTemplateAction {
     Ls,
     /// Delete a saved warm CI template.
     Rm { key: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum WinAction {
+    /// Show Windows 11 VM status.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start or resume Windows 11 VM (restores compressed `.qvm.zst` state if present).
+    Start {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hibernate Windows 11 VM to disk (0 host RAM).
+    Suspend {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cleanly power off Windows 11 VM via ACPI.
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture a JPEG screenshot via hypervisor QMP.
+    Screenshot {
+        #[arg(long, default_value_t = 78)]
+        quality: u8,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send 1–20 keyboard/pointer actions as JSON (via `--actions-json` or stdin).
+    Input {
+        #[arg(long, default_value = "panel")]
+        owner: String,
+        #[arg(long)]
+        actions_json: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn handle_win(client: &mut Client, action: WinAction) -> Result<()> {
+    match action {
+        WinAction::Status { json } => match client.call(&Request::WinVmStatus)? {
+            Response::WinVmStatus(info) => print_win_info(&info, json),
+            other => unexpected(other),
+        },
+        WinAction::Start { json } => match client.call(&Request::WinVmStart)? {
+            Response::WinVmStatus(info) => print_win_info(&info, json),
+            other => unexpected(other),
+        },
+        WinAction::Suspend { json } => match client.call(&Request::WinVmSuspend)? {
+            Response::WinVmStatus(info) => print_win_info(&info, json),
+            other => unexpected(other),
+        },
+        WinAction::Stop { json } => match client.call(&Request::WinVmStop)? {
+            Response::WinVmStatus(info) => print_win_info(&info, json),
+            other => unexpected(other),
+        },
+        WinAction::Screenshot { quality, json } => match client.call(&Request::WinVmScreenshot { quality: Some(quality) })? {
+            Response::WinVmScreenshot { state, width, height, jpeg_base64 } => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&serde_json::json!({
+                            "state": win_state_str(state),
+                            "width": width,
+                            "height": height,
+                            "image": format!("data:image/jpeg;base64,{jpeg_base64}"),
+                        }))?
+                    );
+                } else {
+                    println!("{jpeg_base64}");
+                }
+                Ok(())
+            }
+            other => unexpected(other),
+        },
+        WinAction::Input { owner, actions_json, json } => {
+            let raw = match actions_json {
+                Some(s) => s,
+                None => {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                    buf
+                }
+            };
+            let actions: Vec<WinVmInputAction> = serde_json::from_str(&raw).context("parsing Windows input actions JSON")?;
+            match client.call(&Request::WinVmInput { owner: Some(owner), actions })? {
+                Response::WinVmInputOk { state } => {
+                    if json {
+                        println!("{}", serde_json::to_string(&serde_json::json!({ "state": win_state_str(state) }))?);
+                    } else {
+                        println!("ok ({})", win_state_str(state));
+                    }
+                    Ok(())
+                }
+                other => unexpected(other),
+            }
+        }
+    }
+}
+
+fn win_state_str(state: WinVmState) -> &'static str {
+    match state {
+        WinVmState::Stopped => "stopped",
+        WinVmState::Suspended => "suspended",
+        WinVmState::Starting => "starting",
+        WinVmState::Running => "running",
+        WinVmState::Stopping => "stopping",
+    }
+}
+
+fn print_win_info(info: &WinVmInfo, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(info)?);
+        return Ok(());
+    }
+    println!(
+        "{}  state={}  backend={}  cpus={}  ram={}MiB  display={}x{}  saved_state={}",
+        info.name,
+        win_state_str(info.state),
+        info.backend,
+        info.cpus,
+        info.memory_mib,
+        info.width,
+        info.height,
+        info.has_saved_state
+    );
+    Ok(())
 }
 
 #[derive(Subcommand, Debug)]
