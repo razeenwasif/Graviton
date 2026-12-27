@@ -398,6 +398,7 @@ impl Remote {
         };
         let ok = matches!(reply, Response::Paired { .. } | Response::Authenticated { .. });
         write.write_all(&encode_line(&reply)).await?;
+                    write.flush().await?;
         if !ok {
             return Ok(());
         }
@@ -489,6 +490,7 @@ impl Remote {
                 _ => {
                     let response = crate::handle(request, &backend).await;
                     write.write_all(&encode_line(&response)).await?;
+                    write.flush().await?;
                 }
             }
         }

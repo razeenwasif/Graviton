@@ -815,21 +815,30 @@ fn relay(mut conn: ClientConnection, mut tcp: TcpStream, mut local: UnixStream) 
             return Err(err);
         }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            match conn.read_tls(&mut tcp) {
-                Ok(0) => break,
-                Ok(_) => {
-                    conn.process_new_packets().map_err(io::Error::other)?;
-                    loop {
-                        match conn.reader().read(&mut buf) {
-                            Ok(0) => return local.shutdown(std::net::Shutdown::Both),
-                            Ok(n) => local.write_all(&buf[..n])?,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => return Err(e),
+            let mut eof = false;
+            loop {
+                match conn.read_tls(&mut tcp) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        conn.process_new_packets().map_err(io::Error::other)?;
+                        loop {
+                            match conn.reader().read(&mut buf) {
+                                Ok(0) => return local.shutdown(std::net::Shutdown::Both),
+                                Ok(n) => local.write_all(&buf[..n])?,
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e),
+            }
+            if eof {
+                break;
             }
         }
         if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
