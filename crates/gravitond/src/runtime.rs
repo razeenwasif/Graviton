@@ -358,6 +358,22 @@ impl Engine {
                 let _ = tokio::task::spawn_blocking(move || e.launch_auto(&id, 0)).await;
             });
         }
+        let idle_secs = crate::ram_budget::configured_macvm_idle_hibernate_secs();
+        if idle_secs > 0 {
+            let sw = Arc::clone(&engine);
+            engine.rt.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    if sw.shutting_down.load(Ordering::SeqCst) { break; }
+                    let pool = Arc::clone(&sw.mac_vms);
+                    for name in tokio::task::spawn_blocking(move || pool.sweep_idle_hibernation(idle_secs)).await.unwrap_or_default() {
+                        eprintln!("mac_vm: auto-hibernated idle slot {name} after {idle_secs}s");
+                    }
+                }
+            });
+        }
         Ok(engine)
     }
 
@@ -391,6 +407,23 @@ impl Engine {
         }
     }
 
+    pub fn active_linux_memory_mib(&self) -> u64 {
+        let ids: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
+        let specs = self.specs.lock().unwrap();
+        ids.iter().map(|id| specs.get(id).map_or(DEFAULT_MEMORY_MIB, |s| s.memory_mib)).sum()
+    }
+    pub fn ensure_ram_budget(&self, requested_mib: u64, exclude_mac_vm: Option<&str>) {
+        use crate::ram_budget::{ParallelsProbe, SystemParallelsProbe, configured_budget_mib, plan_reclamation};
+        let plan = plan_reclamation(configured_budget_mib(), self.active_linux_memory_mib(), &self.mac_vms.running_allocations(), &SystemParallelsProbe.list_running(), requested_mib, exclude_mac_vm);
+        for vm_name in &plan.hibernate_mac_vms {
+            eprintln!("ram_budget: projected {} MiB > {} MiB; hibernating idle macOS slot {vm_name}", plan.projected_before_mib, plan.budget_mib);
+            if let Err(err) = self.mac_vms.hibernate_slot(vm_name) { eprintln!("ram_budget: hibernate {vm_name} failed: {err:#}"); }
+        }
+        for pvm in &plan.suspend_parallels {
+            eprintln!("ram_budget: projected {} MiB > {} MiB; suspending Parallels VM {}", plan.projected_before_mib, plan.budget_mib, pvm.name);
+            if let Err(err) = SystemParallelsProbe.suspend(&pvm.uuid) { eprintln!("ram_budget: suspend {} failed: {err:#}", pvm.name); }
+        }
+    }
     pub fn engine_info(&self) -> EngineInfo {
         let running_ids: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
         let store = self.store.lock().unwrap();
@@ -2272,6 +2305,7 @@ impl Engine {
         config.switch_port = Some(port.vm_fd());
         config.identity = Some(identity.clone());
 
+        self.ensure_ram_budget(manifest.memory_mib, None);
         let vm = Arc::new(AppleHypervisor::new().restore_vm(&config, &tpl_dir.join("state.vzsave"))?);
         let fd = vm.connect(AGENT_VSOCK_PORT).context("connecting to restored warm VM agent")?;
         let agent = Arc::new(Mutex::new(File::from(fd)));
@@ -3133,6 +3167,7 @@ impl Engine {
             config.cache_disk = Some(prepare_cache_disk(&vm_dir, cache_src)?);
         }
         config.cpus = spec.cpus;
+        self.ensure_ram_budget(spec.memory_mib, None);
         config.memory_mib = spec.memory_mib;
         let hardware_isolated = spec.egress.is_restricted();
         config.network = if hardware_isolated { NetworkMode::None } else { NetworkMode::Nat };
