@@ -22,7 +22,7 @@ use graviton_proto::frame::{Decoder, Frame};
 use remote::Target;
 use graviton_proto::{
     BuildSecret, BuildSpec, CommitSpec, ContainerStatus, ContainerSummary, ExecSpec, FileKind, ImagePushProgress,
-    LogLine, LogStream, MacVmControlAction, MacVmLeaseSpec, MacVmPoolStatus, MacVmSlot, MacVmStatus, WinVmInfo, WinVmInputAction, WinVmState, OffloadPolicy,
+    LogLine, LogStream, MacVmControlAction, MacVmLeaseSpec, MacVmPoolStatus, MacVmSlot, MacVmStatus, LinuxVmInfo, LinuxVmState, WinVmInfo, WinVmInputAction, WinVmState, OffloadPolicy,
     PortProtocol, PowerStatus, PullProgress, Request, Response, RestartPolicy, RunSpec, decode_line, encode_line,
 };
 
@@ -633,6 +633,11 @@ enum Command {
     Win {
         #[command(subcommand)]
         action: WinAction,
+    },
+    /// Manage native Linux ARM64 VMs (`ls`, `status`, `start`, `suspend`, `stop`, `logs`, `display`, `ssh`).
+    Linux {
+        #[command(subcommand)]
+        action: LinuxAction,
     },
     /// Parse and normalise an image reference (no daemon needed).
     Resolve { reference: String },
@@ -1895,6 +1900,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Win { action } => {
             handle_win(&mut client, action)?;
+        }
+        Command::Linux { action } => {
+            handle_linux(&mut client, &target, action)?;
         }
         Command::Resolve { .. }
         | Command::DockerEnv { .. }
@@ -3764,6 +3772,12 @@ mod tests {
         assert!(matches!(win_st.command, Command::Win { action: WinAction::Status { json: true } }));
         let win_ss = Cli::try_parse_from(["grav", "win", "screenshot", "--quality", "80", "--json"]).unwrap();
         assert!(matches!(win_ss.command, Command::Win { action: WinAction::Screenshot { quality: 80, json: true } }));
+        let linux_st = Cli::try_parse_from(["grav", "linux", "status", "--name", "arch", "--json"]).unwrap();
+        assert!(matches!(linux_st.command, Command::Linux { action: LinuxAction::Status { ref name, json: true } } if name.as_deref() == Some("arch")));
+        let linux_disp = Cli::try_parse_from(["grav", "linux", "display", "--gui", "1280x800"]).unwrap();
+        assert!(matches!(linux_disp.command, Command::Linux { action: LinuxAction::Display { ref gui, headless: false, .. } } if gui.as_deref() == Some("1280x800")));
+        let linux_ssh = Cli::try_parse_from(["grav", "linux", "ssh", "--", "uname", "-a"]).unwrap();
+        assert!(matches!(linux_ssh.command, Command::Linux { action: LinuxAction::Ssh { ref command, .. } } if command == &["uname", "-a"]));
         let mv_status = Cli::try_parse_from(["grav", "macvm", "ls", "--json"]).unwrap();
         assert!(matches!(mv_status.command, Command::Macvm { action: MacvmAction::Status { json: true } }));
 
@@ -4650,4 +4664,232 @@ fn macvm_status_str(status: MacVmStatus) -> &'static str {
         MacVmStatus::Available => "available",
         MacVmStatus::Failed => "failed",
     }
+}
+
+#[derive(Subcommand, Debug)]
+enum LinuxAction {
+    /// List configured native Linux VMs.
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show status of a native Linux VM (defaults to `arch`).
+    Status {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start or resume a native Linux VM (restores `.vzsave` state if present).
+    Start {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hibernate a native Linux VM to `.vzsave` on disk (0 host RAM).
+    Suspend {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Power off a native Linux VM via ACPI (or `--force` to kill immediately).
+    Stop {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the serial console log (`hvc0`) of a Linux VM.
+    Logs {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        tail: usize,
+    },
+    /// Switch a Linux VM between headless mode (`--headless`) and virtio-gpu (`--gui WxH`).
+    Display {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_name = "WxH", conflicts_with = "headless")]
+        gui: Option<String>,
+        #[arg(long, conflicts_with = "gui")]
+        headless: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Connect to a Linux VM over SSH (auto-starts/resumes if needed).
+    Ssh {
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional command to run inside the Linux VM.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+}
+
+fn parse_gui_dims(spec: &str) -> Result<(u32, u32)> {
+    let (w, h) = spec.split_once(['x', 'X']).ok_or_else(|| anyhow::anyhow!("expected WIDTHxHEIGHT (e.g. 1280x800), got `{spec}`"))?;
+    let width: u32 = w.trim().parse().with_context(|| format!("invalid width in `{spec}`"))?;
+    let height: u32 = h.trim().parse().with_context(|| format!("invalid height in `{spec}`"))?;
+    Ok((width, height))
+}
+
+fn handle_linux(client: &mut Client, target: &Target, action: LinuxAction) -> Result<()> {
+    match action {
+        LinuxAction::Ls { json } => match client.call(&Request::LinuxVmList)? {
+            Response::LinuxVmList(vms) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&vms)?);
+                } else if vms.is_empty() {
+                    println!("(no Linux VMs configured)");
+                } else {
+                    println!("{:<12} {:<11} {:<6} {:<10} {:<9} {:<16} {:<10} DISPLAY", "NAME", "STATE", "CPUS", "RAM", "ROSETTA", "IP", "SSH");
+                    for v in &vms {
+                        let ram = match v.balloon_target_mib {
+                            Some(b) if b != v.memory_mib => format!("{b}/{}M", v.memory_mib),
+                            _ => format!("{}M", v.memory_mib),
+                        };
+                        let ssh = v.ssh_port.map(|p| format!(":{p}")).unwrap_or_else(|| "—".into());
+                        println!(
+                            "{:<12} {:<11} {:<6} {:<10} {:<9} {:<16} {:<10} {}",
+                            v.name,
+                            linux_state_str(v.state),
+                            v.cpus,
+                            ram,
+                            if v.rosetta { "yes" } else { "no" },
+                            v.ip.as_deref().unwrap_or("—"),
+                            ssh,
+                            v.display.as_deref().unwrap_or("headless"),
+                        );
+                    }
+                }
+                Ok(())
+            }
+            other => unexpected(other),
+        },
+        LinuxAction::Status { name, json } => match client.call(&Request::LinuxVmStatus { name })? {
+            Response::LinuxVmStatus(info) => print_linux_info(&info, json),
+            other => unexpected(other),
+        },
+        LinuxAction::Start { name, json } => match client.call(&Request::LinuxVmStart { name })? {
+            Response::LinuxVmStatus(info) => print_linux_info(&info, json),
+            other => unexpected(other),
+        },
+        LinuxAction::Suspend { name, json } => match client.call(&Request::LinuxVmSuspend { name })? {
+            Response::LinuxVmStatus(info) => print_linux_info(&info, json),
+            other => unexpected(other),
+        },
+        LinuxAction::Stop { name, force, json } => match client.call(&Request::LinuxVmStop { name, force })? {
+            Response::LinuxVmStatus(info) => print_linux_info(&info, json),
+            other => unexpected(other),
+        },
+        LinuxAction::Logs { name, tail } => match client.call(&Request::LinuxVmLogs { name, tail: Some(tail) })? {
+            Response::LinuxVmLogs { content, .. } => {
+                print!("{content}");
+                Ok(())
+            }
+            other => unexpected(other),
+        },
+        LinuxAction::Display { name, gui, headless, json } => {
+            let (width, height) = if let Some(spec) = gui {
+                let (w, h) = parse_gui_dims(&spec)?;
+                (Some(w), Some(h))
+            } else if headless {
+                (None, None)
+            } else {
+                bail!("pass `--gui WIDTHxHEIGHT` or `--headless`");
+            };
+            match client.call(&Request::LinuxVmSetDisplay { name, width, height })? {
+                Response::LinuxVmStatus(info) => print_linux_info(&info, json),
+                other => unexpected(other),
+            }
+        }
+        LinuxAction::Ssh { name, command } => {
+            let mut info = match client.call(&Request::LinuxVmStart { name })? {
+                Response::LinuxVmStatus(i) => i,
+                other => return unexpected(other),
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while info.ssh_port.is_none() && info.ip.is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                if let Response::LinuxVmStatus(i) = client.call(&Request::LinuxVmStatus { name: Some(info.name.clone()) })? {
+                    info = i;
+                }
+            }
+            let mut cmd = std::process::Command::new("ssh");
+            cmd.args(["-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"]);
+            match target {
+                Target::Local(_) => {
+                    if let Some(port) = info.ssh_port {
+                        cmd.args(["-p", &port.to_string(), &format!("{}@127.0.0.1", info.ssh_user)]);
+                    } else if let Some(ref ip) = info.ip {
+                        cmd.arg(format!("{}@{ip}", info.ssh_user));
+                    } else {
+                        bail!("Linux VM `{}` has no IP or forwarded SSH port yet (check `grav linux logs`)", info.name);
+                    }
+                }
+                Target::Remote(host) => {
+                    cmd.args(["-J", &host.address]);
+                    if let Some(port) = info.ssh_port {
+                        cmd.args(["-p", &port.to_string(), &format!("{}@127.0.0.1", info.ssh_user)]);
+                    } else if let Some(ref ip) = info.ip {
+                        cmd.arg(format!("{}@{ip}", info.ssh_user));
+                    } else {
+                        bail!("Linux VM `{}` on `{}` has no IP yet (check `grav --host {} linux logs`)", info.name, host.name, host.name);
+                    }
+                }
+            }
+            if !command.is_empty() {
+                cmd.arg("--");
+                cmd.args(&command);
+            }
+            let status = cmd.status().context("launching ssh")?;
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn linux_state_str(state: LinuxVmState) -> &'static str {
+    match state {
+        LinuxVmState::Stopped => "stopped",
+        LinuxVmState::Suspended => "suspended",
+        LinuxVmState::Starting => "starting",
+        LinuxVmState::Running => "running",
+        LinuxVmState::Stopping => "stopping",
+    }
+}
+
+fn print_linux_info(info: &LinuxVmInfo, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(info)?);
+        return Ok(());
+    }
+    let ram = match info.balloon_target_mib {
+        Some(b) if b != info.memory_mib => format!("{b}/{} MiB", info.memory_mib),
+        _ => format!("{} MiB", info.memory_mib),
+    };
+    println!(
+        "{}: {} ({}, {} vCPU, {}, rosetta={}, display={}, ip={}, ssh_port={}, saved_state={})",
+        info.name,
+        linux_state_str(info.state),
+        info.backend,
+        info.cpus,
+        ram,
+        if info.rosetta { "on" } else { "off" },
+        info.display.as_deref().unwrap_or("headless"),
+        info.ip.as_deref().unwrap_or("—"),
+        info.ssh_port.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
+        if info.has_saved_state { "yes" } else { "no" },
+    );
+    if let Some(ref err) = info.error {
+        println!("note: {err}");
+    }
+    Ok(())
 }
