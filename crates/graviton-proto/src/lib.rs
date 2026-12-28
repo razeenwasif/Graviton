@@ -1780,6 +1780,43 @@ pub enum WinVmInputAction {
     Scroll { x: u32, y: u32, dy: i32 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxVmState {
+    Stopped,
+    Suspended,
+    Starting,
+    Running,
+    Stopping,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxVmInfo {
+    pub name: String,
+    pub state: LinuxVmState,
+    pub backend: String,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon_target_mib: Option<u64>,
+    pub rosetta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    pub ssh_user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
+    pub mac_address: String,
+    pub disk_path: String,
+    pub has_saved_state: bool,
+    pub idle_suspend_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacVmLeaseSpec {
     pub thread_id: String,
@@ -2128,6 +2165,46 @@ pub enum Request {
         owner: Option<String>,
         actions: Vec<WinVmInputAction>,
     },
+    /// List all configured native Linux VMs.
+    LinuxVmList,
+    /// Inspect status of a native Linux VM (defaults to configured default VM).
+    LinuxVmStatus {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Start or resume a native Linux VM (restores `.vzsave` state if present).
+    LinuxVmStart {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Hibernate a native Linux VM to `.vzsave` on disk (0 host RAM).
+    LinuxVmSuspend {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Cleanly power off a native Linux VM via ACPI (or force kill).
+    LinuxVmStop {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Read the tail of a native Linux VM's serial console log (`hvc0`).
+    LinuxVmLogs {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        tail: Option<usize>,
+    },
+    /// Configure headless (`None`) vs virtio-gpu display (`Some(width, height)`) for a Linux VM.
+    LinuxVmSetDisplay {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+    },
 }
 
 /// A daemon response. Serialises as `{"type": "...", "data": ...}`.
@@ -2231,6 +2308,12 @@ pub enum Response {
     },
     WinVmInputOk {
         state: WinVmState,
+    },
+    LinuxVmList(Vec<LinuxVmInfo>),
+    LinuxVmStatus(LinuxVmInfo),
+    LinuxVmLogs {
+        name: String,
+        content: String,
     },
     Error { message: String },
 }
@@ -3818,6 +3901,53 @@ mod tests {
                 jpeg_base64: "/9j/4AAQ".into(),
             },
             Response::WinVmInputOk { state: WinVmState::Running },
+        ];
+        for r in resps {
+            let line = encode_line(&r);
+            assert_eq!(decode_line::<Response>(&line).unwrap(), r);
+        }
+    }
+
+    #[test]
+    fn linux_vm_protocol_roundtrip() {
+        let reqs = [
+            Request::LinuxVmList,
+            Request::LinuxVmStatus { name: Some("arch".into()) },
+            Request::LinuxVmStart { name: None },
+            Request::LinuxVmSuspend { name: Some("arch".into()) },
+            Request::LinuxVmStop { name: Some("arch".into()), force: true },
+            Request::LinuxVmLogs { name: Some("arch".into()), tail: Some(80) },
+            Request::LinuxVmSetDisplay { name: Some("arch".into()), width: Some(1280), height: Some(800) },
+            Request::LinuxVmSetDisplay { name: Some("arch".into()), width: None, height: None },
+        ];
+        for r in reqs {
+            let line = encode_line(&r);
+            assert_eq!(decode_line::<Request>(&line).unwrap(), r);
+        }
+        let info = LinuxVmInfo {
+            name: "arch".into(),
+            state: LinuxVmState::Running,
+            backend: "virtualization.framework".into(),
+            cpus: 4,
+            memory_mib: 2048,
+            balloon_target_mib: Some(1024),
+            rosetta: true,
+            display: None,
+            ip: Some("192.168.64.9".into()),
+            ssh_user: "arch".into(),
+            ssh_port: Some(2222),
+            mac_address: "02:47:72:aa:00:01".into(),
+            disk_path: "/tmp/arch/disk.raw".into(),
+            has_saved_state: false,
+            idle_suspend_secs: 600,
+            uptime_secs: Some(42),
+            error: None,
+        };
+        let resps = [
+            Response::LinuxVmList(vec![info.clone()]),
+            Response::LinuxVmStatus(info),
+            Response::LinuxVmLogs { name: "arch".into(), content: "Arch Linux
+".into() },
         ];
         for r in resps {
             let line = encode_line(&r);

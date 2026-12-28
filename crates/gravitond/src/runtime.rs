@@ -294,6 +294,7 @@ pub struct Engine {
     pub tunnels: Arc<crate::migrate::TunnelManager>,
     pub mac_vms: Arc<crate::mac_vm::MacVmPool>,
     pub win_vm: Arc<crate::win_vm::WinVmManager>,
+    pub linux_vms: Arc<crate::linux_vm::LinuxVmManager>,
     warm_template_leases: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -348,6 +349,7 @@ impl Engine {
             tunnels: Arc::new(crate::migrate::TunnelManager::default()),
             mac_vms: Arc::new(crate::mac_vm::MacVmPool::open(paths::support_dir().join("mac-vm-pool.json"))?),
             win_vm: Arc::new(crate::win_vm::WinVmManager::open(paths::support_dir().join("win-vm.json"))),
+            linux_vms: Arc::new(crate::linux_vm::LinuxVmManager::open(paths::support_dir().join("linux-vms.json"))),
             warm_template_leases: Arc::new(Mutex::new(HashSet::new())),
         });
         let autostart = engine.restore()?;
@@ -375,6 +377,8 @@ impl Engine {
                     }
                     let wvm = Arc::clone(&sw.win_vm);
                     let _ = tokio::task::spawn_blocking(move || wvm.sweep_idle()).await;
+                    let lvm = Arc::clone(&sw.linux_vms);
+                    let _ = tokio::task::spawn_blocking(move || lvm.sweep_idle()).await;
                 }
             });
         }
@@ -385,6 +389,7 @@ impl Engine {
     /// altering saved `want_running` state so restart policies bring them back.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.linux_vms.shutdown_all();
         for (_, handle) in self.pending_restarts.lock().unwrap().drain() {
             handle.abort();
         }
@@ -420,7 +425,9 @@ impl Engine {
         use crate::ram_budget::{ParallelsProbe, SystemParallelsProbe, configured_budget_mib, plan_reclamation};
         let budget = configured_budget_mib();
         let win_running_mib = if exclude_mac_vm == Some("__win_vm__") { None } else { self.win_vm.running_memory_mib() };
-        let base_linux = self.active_linux_memory_mib() + win_running_mib.unwrap_or(0);
+        let exclude_linux = exclude_mac_vm.and_then(|e| e.strip_prefix("__linux_vm__:"));
+        let linux_vm_mib = self.linux_vms.running_memory_mib(exclude_linux);
+        let base_linux = self.active_linux_memory_mib() + win_running_mib.unwrap_or(0) + linux_vm_mib;
         let plan = plan_reclamation(budget, base_linux, &self.mac_vms.running_allocations(), &SystemParallelsProbe.list_running(), requested_mib, exclude_mac_vm);
         for vm_name in &plan.hibernate_mac_vms {
             eprintln!("ram_budget: projected {} MiB > {} MiB; hibernating idle macOS slot {vm_name}", plan.projected_before_mib, plan.budget_mib);
@@ -433,6 +440,11 @@ impl Engine {
         if plan.projected_after_mib > budget && win_running_mib.is_some() && self.win_vm.is_idle_for_reclaim() {
             eprintln!("ram_budget: projected {} MiB > {} MiB; hibernating idle Windows 11 VM", plan.projected_after_mib, budget);
             if let Err(err) = self.win_vm.suspend() { eprintln!("ram_budget: hibernate Windows 11 failed: {err:#}"); }
+        }
+        if plan.projected_after_mib > budget && linux_vm_mib > 0 {
+            for name in self.linux_vms.reclaim_idle(exclude_linux) {
+                eprintln!("ram_budget: projected {} MiB > {} MiB; hibernated idle Linux VM {name}", plan.projected_after_mib, budget);
+            }
         }
     }
     pub fn engine_info(&self) -> EngineInfo {
@@ -6403,6 +6415,7 @@ mod tests {
             tunnels: Arc::new(crate::migrate::TunnelManager::default()),
             mac_vms: Arc::new(crate::mac_vm::MacVmPool::open(dir.join("mac-vm-pool.json")).unwrap()),
             win_vm: Arc::new(crate::win_vm::WinVmManager::open(dir.join("win-vm.json"))),
+            linux_vms: Arc::new(crate::linux_vm::LinuxVmManager::open(dir.join("linux-vms.json"))),
             warm_template_leases: Arc::new(Mutex::new(HashSet::new())),
         };
 

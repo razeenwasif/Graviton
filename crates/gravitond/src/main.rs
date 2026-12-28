@@ -24,6 +24,7 @@ mod runtime;
 mod snapshot;
 mod switch;
 mod upload;
+mod linux_vm;
 mod win_vm;
 
 use std::path::PathBuf;
@@ -1320,6 +1321,9 @@ pub(crate) async fn handle(request: Request, backend: &Backend) -> Response {
                 Request::WinVmStatus | Request::WinVmStart | Request::WinVmSuspend | Request::WinVmStop | Request::WinVmScreenshot { .. } | Request::WinVmInput { .. } => {
                     Response::Error { message: "[host_unavailable] Windows VM is unavailable in --demo mode".into() }
                 }
+                Request::LinuxVmList | Request::LinuxVmStatus { .. } | Request::LinuxVmStart { .. } | Request::LinuxVmSuspend { .. } | Request::LinuxVmStop { .. } | Request::LinuxVmLogs { .. } | Request::LinuxVmSetDisplay { .. } => {
+                    Response::Error { message: "[host_unavailable] Linux VMs are unavailable in --demo mode".into() }
+                }
                 _ => Response::Error { message: "gravitond is serving demo data; restart it without --demo to pull, run, exec and browse files".into() },
             }
         }
@@ -1507,6 +1511,23 @@ pub(crate) async fn handle(request: Request, backend: &Backend) -> Response {
                     Request::WinVmInput { owner, actions } => {
                         engine.win_vm.input(owner.as_deref().unwrap_or("panel"), &actions)?;
                         Response::WinVmInputOk { state: graviton_proto::WinVmState::Running }
+                    }
+                    Request::LinuxVmList => Response::LinuxVmList(engine.linux_vms.list()),
+                    Request::LinuxVmStatus { name } => Response::LinuxVmStatus(engine.linux_vms.status(name.as_deref())?),
+                    Request::LinuxVmStart { name } => {
+                        let req_mib = engine.linux_vms.configured_memory_mib(name.as_deref());
+                        let exclude = name.as_deref().map(|n| format!("__linux_vm__:{n}"));
+                        engine.ensure_ram_budget(req_mib, exclude.as_deref());
+                        Response::LinuxVmStatus(engine.linux_vms.start(name.as_deref())?)
+                    }
+                    Request::LinuxVmSuspend { name } => Response::LinuxVmStatus(engine.linux_vms.suspend(name.as_deref())?),
+                    Request::LinuxVmStop { name, force } => Response::LinuxVmStatus(engine.linux_vms.stop(name.as_deref(), force)?),
+                    Request::LinuxVmLogs { name, tail } => {
+                        let (vm_name, content) = engine.linux_vms.logs(name.as_deref(), tail)?;
+                        Response::LinuxVmLogs { name: vm_name, content }
+                    }
+                    Request::LinuxVmSetDisplay { name, width, height } => {
+                        Response::LinuxVmStatus(engine.linux_vms.set_display(name.as_deref(), width, height)?)
                     }
                     Request::Exec(_)
                     | Request::GetArchive { .. }
