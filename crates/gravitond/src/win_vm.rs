@@ -3,8 +3,9 @@
 //! Replaces Parallels Desktop with headless `qemu-system-aarch64 -M virt,highmem=on -accel hvf`:
 //! - Direct QMP `screendump` → JPEG capture (works at UEFI, Lock Screen, UAC, and Desktop).
 //! - Direct QMP USB HID `input-send-event` (`usb-kbd` + `usb-tablet`) with 10s single-owner lock.
-//! - Live `virtio-balloon` RAM reclamation after 60s idle.
-//! - Fast `zstd`-compressed hibernate/resume (`state.qvm.zst`, ~2s suspend/resume, 0 host RAM).
+//! - Fast `zstd`-compressed idle hibernate/resume (`state.qvm.zst`, default 180s idle, ~1.5–3.3s, 0 host RAM).
+//! - `virtio-balloon` kept attached for snapshot compatibility, with idle shrinking disabled by
+//!   default on Apple Silicon HVF (16 KiB host pages + HVF prevent RAM reclamation and inflate `phys_footprint`).
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -21,8 +22,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const DEFAULT_WIN_MEMORY_MIB: u64 = 3584;
-pub const DEFAULT_WIN_BALLOON_IDLE_MIB: u64 = 2048;
-pub const DEFAULT_WIN_IDLE_SUSPEND_SECS: u64 = 600;
+/// Disabled by default (`== DEFAULT_WIN_MEMORY_MIB`): on Apple Silicon macOS HVF
+/// (16 KiB host pages vs 4 KiB balloon pages), `virtio-balloon` reclaims 0 B of
+/// host RAM while inflating `phys_footprint` up to ~2×. Rely on `state.qvm.zst`
+/// idle hibernation instead to free 100% of host RAM.
+pub const DEFAULT_WIN_BALLOON_IDLE_MIB: u64 = DEFAULT_WIN_MEMORY_MIB;
+pub const DEFAULT_WIN_IDLE_SUSPEND_SECS: u64 = 180;
 const BALLOON_IDLE_DELAY_SECS: u64 = 60;
 const INPUT_OWNER_TTL_SECS: u64 = 10;
 const OCCUPIED_MSG: &str = "Windows is in use. Wait 10 seconds after the last input and retry.";
@@ -296,6 +301,8 @@ impl WinVmManager {
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
+            // Restore full guest RAM if `state.qvm.zst` was saved while shrunk.
+            let _ = reconcile_balloon_to_memory(&mut qmp, cfg.memory_mib);
         }
         Ok(pid)
     }
@@ -461,21 +468,22 @@ impl WinVmManager {
     }
 
     fn restore_balloon_if_shrunk(&self, cfg: &WinVmConfig) {
-        let needs_restore = {
+        let needs_check = {
             let st = self.state.lock().unwrap();
-            st.balloon_target_mib.is_some_and(|cur| cur < cfg.memory_mib)
+            st.balloon_target_mib.is_none_or(|cur| cur < cfg.memory_mib)
         };
-        if needs_restore {
+        if needs_check {
             if let Ok(mut qmp) = QmpClient::connect(&cfg.qmp_socket, Duration::from_secs(3)) {
-                if qmp.call("balloon", Some(json!({ "value": cfg.memory_mib * 1024 * 1024 }))).is_ok() {
-                    self.state.lock().unwrap().balloon_target_mib = Some(cfg.memory_mib);
+                if let Ok(target_mib) = reconcile_balloon_to_memory(&mut qmp, cfg.memory_mib) {
+                    self.state.lock().unwrap().balloon_target_mib = Some(target_mib);
                 }
             }
         }
     }
 
-    /// Background 60s idle sweeper: shrinks `virtio-balloon` after 60s idle and
-    /// hibernates to `state.qvm.zst` after `idle_suspend_secs` idle.
+    /// Background 60s idle sweeper: hibernates to `state.qvm.zst` after `idle_suspend_secs`
+    /// idle (default 180s), and only shrinks `virtio-balloon` if explicitly opted in via
+    /// `balloon_idle_mib < memory_mib`.
     pub fn sweep_idle(&self) {
         let cfg = self.load_config();
         if !Self::probe_live_qmp(&cfg) {
@@ -507,6 +515,22 @@ impl WinVmManager {
             }
         }
     }
+}
+
+/// Query QMP `query-balloon` and only call `balloon` when the guest is shrunk
+/// below `memory_mib` (avoids redundant balloon calls that inflate macOS HVF `phys_footprint`).
+fn reconcile_balloon_to_memory(qmp: &mut QmpClient, memory_mib: u64) -> Result<u64> {
+    let target_bytes = memory_mib.saturating_mul(1024 * 1024);
+    let actual_bytes = qmp
+        .call("query-balloon", None)
+        .ok()
+        .and_then(|v| v.get("actual").and_then(Value::as_u64));
+    if let Some(actual) = actual_bytes {
+        if actual < target_bytes {
+            qmp.call("balloon", Some(json!({ "value": target_bytes })))?;
+        }
+    }
+    Ok(memory_mib)
 }
 
 struct QmpClient {
@@ -805,6 +829,108 @@ mod tests {
         assert_eq!(mgr.status().state, WinVmState::Stopped);
         fs::write(&state_path, b"zstd").unwrap();
         assert_eq!(mgr.status().state, WinVmState::Suspended);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_config_disables_idle_balloon_and_sets_3m_idle_suspend() {
+        let cfg = WinVmConfig::default();
+        assert_eq!(cfg.balloon_idle_mib, DEFAULT_WIN_MEMORY_MIB);
+        assert_eq!(cfg.balloon_idle_mib, cfg.memory_mib);
+        assert_eq!(DEFAULT_WIN_IDLE_SUSPEND_SECS, 180);
+    }
+
+    fn spawn_mock_qmp(sock: &Path, actual_bytes: u64) -> std::thread::JoinHandle<Vec<String>> {
+        use std::os::unix::net::UnixListener;
+        let _ = fs::remove_file(sock);
+        let listener = UnixListener::bind(sock).unwrap();
+        std::thread::spawn(move || {
+            let mut cmds = Vec::new();
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11}}}}\n").unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let exec = req["execute"].as_str().unwrap_or("").to_string();
+                cmds.push(exec.clone());
+                let resp = match exec.as_str() {
+                    "query-balloon" => json!({ "return": { "actual": actual_bytes } }),
+                    _ => json!({ "return": {} }),
+                };
+                stream.write_all(format!("{resp}\n").as_bytes()).unwrap();
+                line.clear();
+            }
+            cmds
+        })
+    }
+
+    #[test]
+    fn reconcile_balloon_restores_only_when_shrunk() {
+        let dir = std::env::temp_dir().join(format!("graviton-qmp-reconcile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sock_shrunk = dir.join("shrunk.sock");
+        let h1 = spawn_mock_qmp(&sock_shrunk, 2048 * 1024 * 1024);
+        {
+            let mut qmp = QmpClient::connect(&sock_shrunk, Duration::from_secs(2)).unwrap();
+            assert_eq!(reconcile_balloon_to_memory(&mut qmp, 3584).unwrap(), 3584);
+        }
+        assert_eq!(h1.join().unwrap(), vec!["qmp_capabilities", "query-balloon", "balloon"]);
+
+        let sock_full = dir.join("full.sock");
+        let h2 = spawn_mock_qmp(&sock_full, 3584 * 1024 * 1024);
+        {
+            let mut qmp = QmpClient::connect(&sock_full, Duration::from_secs(2)).unwrap();
+            assert_eq!(reconcile_balloon_to_memory(&mut qmp, 3584).unwrap(), 3584);
+        }
+        assert_eq!(h2.join().unwrap(), vec!["qmp_capabilities", "query-balloon"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_idle_skips_balloon_when_disabled_by_default() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("graviton-qmp-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sweep.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            stream.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11}}}}\n").unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let mut cmds = Vec::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                cmds.push(req["execute"].as_str().unwrap_or("").to_string());
+                stream.write_all(b"{\"return\":{\"status\":\"running\"}}\n").unwrap();
+                line.clear();
+            }
+            cmds
+        });
+
+        let cfg_path = dir.join("win-vm.json");
+        let cfg = WinVmConfig {
+            disk_path: dir.join("win.raw"),
+            sparsebundle_path: None,
+            mount_point: None,
+            nvram_path: dir.join("vars.fd"),
+            state_path: dir.join("state.qvm.zst"),
+            qmp_socket: sock,
+            idle_suspend_secs: 180,
+            ..WinVmConfig::default()
+        };
+        fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+        let mgr = WinVmManager::open(cfg_path);
+        mgr.state.lock().unwrap().last_activity = Instant::now() - Duration::from_secs(90);
+        mgr.sweep_idle();
+        assert_eq!(handle.join().unwrap(), vec!["qmp_capabilities", "query-status"]);
+        assert_eq!(mgr.state.lock().unwrap().balloon_target_mib, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
