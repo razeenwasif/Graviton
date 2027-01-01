@@ -5206,58 +5206,78 @@ fn sample_between(prev: &GuestStats, now: &GuestStats, limit: u64) -> StatSample
 }
 
 /// Adaptive `virtio-balloon` target controller driven by live guest `/proc/meminfo` stats.
+///
+/// Reclaiming is slow and cautious; giving memory back is immediate and
+/// complete. Raising the target costs the host nothing until the guest touches
+/// the pages, while a guest left short evicts and re-reads its own programs
+/// from disk for as long as the shortage lasts.
 struct BalloonController {
     min_target: u64,
     max_target: u64,
     current_target: u64,
+    /// Available memory left to a shrunk guest, for bursts between samples.
+    headroom: u64,
     shrink_streak: u32,
+    /// Samples of sustained headroom needed before shrinking.
+    shrink_after: u32,
     first_sample: bool,
 }
 
 impl BalloonController {
+    const SHRINK_AFTER: u32 = 2;
+    /// After a guest ran short, wait this many samples (30 s) before reclaiming
+    /// again, so bursty work such as a CI job isn't squeezed between steps.
+    const SHRINK_AFTER_GROWTH: u32 = 15;
+
     fn new(limit: u64, min_allowed_bytes: u64) -> Self {
         let min_target = (64 << 20).max(min_allowed_bytes).min(limit);
-        Self { min_target, max_target: limit, current_target: limit, shrink_streak: 0, first_sample: true }
+        // 80 MiB up to the default 1 GiB limit, plus an eighth of anything above it.
+        let headroom = (80 << 20) + limit.saturating_sub(1 << 30) / 8;
+        Self {
+            min_target,
+            max_target: limit,
+            current_target: limit,
+            headroom,
+            shrink_streak: 0,
+            shrink_after: Self::SHRINK_AFTER,
+            first_sample: true,
+        }
     }
 
     fn update(&mut self, stats: &GuestStats) -> Option<u64> {
+        let first_sample = std::mem::replace(&mut self.first_sample, false);
         if stats.memory_total_bytes == 0 || self.max_target <= self.min_target {
-            self.first_sample = false;
             return None;
         }
         let avail = stats.memory_available_bytes;
         let working_set = stats.memory_total_bytes.saturating_sub(avail);
 
-        // Grow immediately on low free RAM to prevent guest OOM kills.
-        if avail < (32 << 20) {
+        // Running short: return everything at once. Growing in steps, one per
+        // sample, left multi-GiB guests thrashing for 10 s and more.
+        if avail < self.headroom / 5 * 2 {
             self.shrink_streak = 0;
-            self.first_sample = false;
-            let target = align_up_16m(working_set.saturating_add(128 << 20))
-                .max(self.current_target.saturating_add(64 << 20))
-                .min(self.max_target);
-            if target > self.current_target {
-                self.current_target = target;
-                return Some(target);
+            if self.current_target < self.max_target {
+                self.shrink_after = Self::SHRINK_AFTER_GROWTH;
+                self.current_target = self.max_target;
+                return Some(self.max_target);
             }
             return None;
         }
 
         // Inflate the balloon (reclaim idle guest pages) after sustained headroom, or right after boot.
-        if avail > (96 << 20) {
+        if avail > self.headroom / 5 * 6 {
             self.shrink_streak = self.shrink_streak.saturating_add(1);
-            let ready = self.first_sample || self.shrink_streak >= 2;
-            self.first_sample = false;
-            if ready {
-                let desired = align_up_16m(working_set.saturating_add(80 << 20)).clamp(self.min_target, self.max_target);
+            if first_sample || self.shrink_streak >= self.shrink_after {
+                let desired = align_up_16m(working_set.saturating_add(self.headroom)).clamp(self.min_target, self.max_target);
                 if self.current_target.saturating_sub(desired) >= (16 << 20) {
                     self.current_target = desired;
                     self.shrink_streak = 0;
+                    self.shrink_after = Self::SHRINK_AFTER;
                     return Some(desired);
                 }
             }
         } else {
             self.shrink_streak = 0;
-            self.first_sample = false;
         }
         None
     }
@@ -6558,13 +6578,38 @@ mod tests {
         assert_eq!(c.update(&gstats(256, 256)), None);
         assert_eq!(c.update(&gstats(256, 256)), Some(80 * mib));
 
-        // Low available memory (< 32 MiB) grows immediately, clamped at max_target.
+        // Running short (< 32 MiB) returns the whole limit at once, not a step per sample.
         let mut grow = BalloonController::new(512 * mib, 4 * mib);
         assert_eq!(grow.update(&gstats(512, 480)), Some(112 * mib));
-        assert_eq!(grow.update(&gstats(112, 16)), Some(224 * mib));
-        assert_eq!(grow.update(&gstats(224, 10)), Some(352 * mib));
-        assert_eq!(grow.update(&gstats(512, 20)), Some(512 * mib));
+        assert_eq!(grow.update(&gstats(112, 16)), Some(512 * mib));
         assert_eq!(grow.update(&gstats(512, 20)), None);
+        // It then waits 15 idle samples, not 2, before reclaiming again.
+        for _ in 0..14 {
+            assert_eq!(grow.update(&gstats(512, 480)), None);
+        }
+        assert_eq!(grow.update(&gstats(512, 480)), Some(112 * mib));
+        assert_eq!(grow.update(&gstats(256, 236)), None);
+        assert_eq!(grow.update(&gstats(256, 256)), Some(80 * mib));
+    }
+
+    #[test]
+    fn balloon_controller_leaves_large_guests_more_headroom() {
+        let mib = 1024 * 1024;
+        let sample = |total_mib: u64, avail_mib: u64| GuestStats {
+            cpus: 4,
+            cpu_busy: 0,
+            cpu_total: 0,
+            memory_total_bytes: total_mib * mib,
+            memory_available_bytes: avail_mib * mib,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            processes: vec![],
+        };
+        // 6 GiB limit: 80 MiB + (6144 - 1024) / 8 = 720 MiB spare, and grows below 288 MiB.
+        let mut c = BalloonController::new(6144 * mib, 4 * mib);
+        assert_eq!(c.update(&sample(6144, 6069)), Some(800 * mib));
+        assert_eq!(c.update(&sample(800, 300)), None);
+        assert_eq!(c.update(&sample(800, 280)), Some(6144 * mib));
     }
 
     #[test]
